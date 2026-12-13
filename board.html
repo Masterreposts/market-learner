@@ -45,4 +45,7 @@ h3{font-size:15px;margin:18px 0 4px;color:#9aa5bd}
 <h3>Scout: other markets <span id="scoutstate">(not scanned yet)</span></h3>
 <p style="color:#9aa5bd;font-size:13px;margin:0 0 4px">Bull = price pushing up, bear = price pushing down. Worth = the typical 5-minute move, so you can compare markets. Click a name to track it.</p>
 <table><thead><tr><th>Market</th><th>Call</th><th>5-min</th><th>Typical 5-min</th><th>Worth</th></tr></thead><tbody id="scout"></tbody></table>
+<h3>Goal scout: markets that pay the goal now <span id="goalscoute">(not scanned yet)</span></h3>
+<p style="color:#9aa5bd;font-size:13px;margin:0 0 4px">Same 45 minutes of candles as the scout above. A market is listed when the plan can pay the goal with the stop under your $5.00 stake and the model has a call for it. Auto uses the biggest goal that pays. Click a name to track it.</p>
+<table><thead><tr><th>Market</th><th>Call</th><th>Score</th><th>Goal</th><th>Window</th><th>Leverage</th><th>Target</th></tr></thead><tbody id="goalscout"></tbody></table>
 <script src="board.js"></script>

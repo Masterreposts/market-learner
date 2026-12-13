@@ -93,6 +93,11 @@ leverage limit = (5.00 / 1.5 - goal) x 100 / (5.00 x 0.13)
 With the $5.00 stake and the 0.13% cost that is about 435X for the $0.50 goal and 128X
 for the $2.50 goal. So one loss never costs more than the stake.
 
+Without leverage no goal is reachable. At 1X the move that pays the goal must also pay
+the cost, so $0.50 needs 10.13% and $2.50 needs 50.13%. The normal 20-minute move on BTC
+is about 0.2%. Leverage does not create profit: it makes a small move worth dollars, and
+it makes a loss worth dollars in the same way.
+
 The line under the goal buttons says what the model did:
 
 ```
@@ -197,13 +202,15 @@ ever reached, so it behaves like "no exit before the window ends".
 
 `node backtest_costs.js` reruns the same test with a fee and a slippage on both sides,
 for fixed take profits from 0.30% to 1.50%. Costs are taken from `paper_scalper.py`
-(fee 0.30% + slippage 0.10% per side = 0.80% round trip) and from Hyperliquid's base
-taker fee (0.045% + 0.02% slippage per side = 0.13% round trip).
+(fee 0.30% + slippage 0.10% per side = 0.80% round trip), from Hyperliquid's base taker
+fee (0.045% + 0.02% slippage per side = 0.13% round trip) and from Hyperliquid's base
+maker fee (0.015% per side, no slippage = 0.03% round trip).
 
 Every level lost money in both cases. The take profit is reached in only about 4% of
 trades at 0.30%, so the result is close to the 5-minute close, and the best mean is
 about +0.017% per trade before costs. A round trip of 0.13% is already 8 times larger
-than that. Levels above about 0.70% are never reached, so they all give the same loss.
+than that, and the maker case of 0.03% is still larger than the best mean. Levels above
+about 0.70% are never reached, so they all give the same loss.
 
 The board still measures how far each trade ran inside the picked window, and a fill
 shows it: `best 0.45% in 20 min`. That measurement is independent of when the
@@ -219,12 +226,13 @@ These buttons send **no order**. They record what you say you got.
   how far your price is from the call price (better or worse).
 - A LONG shows its result against the live price. Sell closes it and moves it to
   **Your fills**, with the result in percent and how late your entry was.
-- The position line and **Your fills** show the result twice: **raw**, the price move,
-  and **net**, the move minus a round-trip cost. The two cost cases live in
-  `board.js` (`CASES`): 0.13% (taker fee 0.045% + slippage 0.02% per side) and 0.80%
-  (fee 0.30% + slippage 0.10% per side). `backtest_costs.js` imports the same cases,
-  and the help text on the page is built from them, so the board and the backtest
-  cannot use different costs.
+- The position line and **Your fills** show the result as **raw**, the price move, and
+  then **net** for each cost case: the move minus a round-trip cost. The cases live in
+  `board.js` (`CASES`): 0.03% (maker fee 0.015% per side, no slippage, because a limit
+  order sets its own price), 0.13% (taker fee 0.045% + slippage 0.02% per side) and
+  0.80% (fee 0.30% + slippage 0.10% per side). `backtest_costs.js` imports the same
+  cases, and the help text on the page is built from all of them, so the board and the
+  backtest cannot use different costs.
 - Beside each net there is the money: the $5 stake times the leverage of that trade
   times the percent. A 0.02% net at 10X is `+$0.01`; a 0.65% net loss is `-$3.25`.
   The board keeps the leverage it opened the trade with, so older fills keep their
@@ -287,6 +295,17 @@ every minute. For each market it shows:
 | Worth | Call strength x typical move. The best row is the most worth watching |
 
 The list is sorted by **Worth**. Click a name to track that market.
+
+**Goal scout: markets that pay the goal now** sits under the scout. It reads the same
+45 minutes of candles and lists only the markets where the plan can pay your goal with
+the stop under your $5.00 stake **and** the model has a call. With the Auto goal it
+shows the biggest goal that pays on each market. The table shows the call, the score,
+the goal, the window, the leverage and the price move. Click a name to track that market
+and trade it.
+
+The score on another market uses the weights the model learned for the coin you track,
+so it is a rough signal, not a tested one. The first scan after Start can be empty,
+because the model has no weights until it has learned.
 
 ## Reading the results
 

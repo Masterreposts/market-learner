@@ -225,9 +225,9 @@ function levCap(goal) {
 // ONE rule for a goal in one window: the target, its net, the leverage it needs, and
 // whether it fits under the stop-loss limit. plan() and the auto goal both use it, so
 // the fit rule is written once.
-function goalRow(goal, w) {
+function goalRow(goal, w, k = CH) {
   const cap = levCap(goal), floor = COST.taker * AUTO_COST_HEADROOM;
-  const reach = typicalRun(CH, w);
+  const reach = typicalRun(k, w);
   const pct = reach === null ? null : Math.max(reach * AUTO_MARGIN, floor);
   const net = pct === null ? null : pct - COST.taker;
   const lev = net && net > 0 ? Math.ceil(goal * 100 / (STAKE * net)) : null;
@@ -235,11 +235,37 @@ function goalRow(goal, w) {
 }
 // The goal the plan uses: yours, or for auto the biggest goal that works now. A concrete
 // goal does not come back here, so plan() can answer "does this goal fit?" by itself.
-function planGoal(state) {
+function planGoal(state, k = CH) {
   const want = goalOf(state);
   if (want) return want;
-  const ok = GOALS.slice().sort((a, b) => b - a).find(g => plan(state, g).fit);
+  const ok = GOALS.slice().sort((a, b) => b - a).find(g => plan(state, g, k).fit);
   return ok !== undefined ? ok : GOALS[0];
+}
+
+// What a market pays for one goal now, or null. Pure, so the goal scout can ask about
+// any market without touching the board.
+function goalFit(name, k, goal) {
+  const fit = WINDOWS.map(w => goalRow(goal, w, k)).filter(r => r.ok)
+    .sort((a, b) => a.lev - b.lev || a.w - b.w)[0];
+  if (!fit) return null;
+  const pct = goal * 100 / (STAKE * fit.lev) + COST.taker;
+  return { name, goal, w: fit.w, lev: fit.lev, pct, net: pct - COST.taker };
+}
+// The best goal a market pays now: your pinned goal, or the biggest that works.
+function marketGoal(name, k, want) {
+  if (want) return goalFit(name, k, want);
+  return GOALS.slice().sort((a, b) => b - a)
+    .map(g => goalFit(name, k, g)).filter(Boolean)[0] || null;
+}
+// The model's call on another market, with the weights the board learned. The same rule
+// as update(): UP above 55%, DOWN below 45%, else no call.
+function callOf(state, k) {
+  if (!state || !k || k.length < 31) return null;
+  const x = features(k, k.length - 1);
+  if (!x) return null;
+  const p = predict(state.w, x);
+  return { call: p > 0.55 ? "UP" : p < 0.45 ? "DOWN" : null,
+    score: Math.round(100 * Math.max(p, 1 - p)) };
 }
 
 // THE PLAN: your dollar goal, the window that pays it, and the leverage that does it.
@@ -248,9 +274,9 @@ function planGoal(state) {
 // up, and it never goes above levCap. The model picks the window that needs the least
 // leverage, so it picks the window with the biggest normal move. If no window pays the
 // goal inside that cap, the plan says so and the board does not open a trade.
-function plan(state, goalPick) {
-  const goal = goalPick !== undefined ? goalPick : planGoal(state);
-  const cap = levCap(goal), rows = WINDOWS.map(w => goalRow(goal, w));
+function plan(state, goalPick, k = CH) {
+  const goal = goalPick !== undefined ? goalPick : planGoal(state, k);
+  const cap = levCap(goal), rows = WINDOWS.map(w => goalRow(goal, w, k));
   const fit = rows.filter(r => r.ok).sort((a, b) => a.lev - b.lev || a.w - b.w)[0];
   if (fit) return { goal, w: fit.w, reach: fit.reach, lev: fit.lev, fit: true, rows, cap,
     pct: goal * 100 / (STAKE * fit.lev) + COST.taker };
@@ -400,24 +426,28 @@ function auto(state, pxIn, qIn) {
     `auto ${q.call} call at ${Math.round(score)}%`);   // score is already percent
 }
 
-// The two cost cases live here and only here. backtest_costs.js imports them, so the
-// board and the backtest cannot drift apart. Each side pays a fee and a slippage; the
-// round trip is both sides. A paper fill keeps the raw price move, and shows these nets.
+// The cost cases live here and only here. backtest_costs.js imports them, so the board
+// and the backtest cannot drift apart. Each side pays a fee and a slippage; the round
+// trip is both sides. A paper fill keeps the raw price move, and shows these nets.
+// A limit (maker) order pays no slippage, because you set the price.
 const CASES = [
+  { key: "maker", label: "Hyperliquid maker", fee: 0.015, slip: 0 },
   { key: "taker", label: "Hyperliquid taker", fee: 0.045, slip: 0.02 },
   { key: "project", label: "project assumption", fee: 0.30, slip: 0.10 },
 ];
-const sides = c => `fee ${c.fee.toFixed(3)}% + slippage ${c.slip.toFixed(2)}% per side`;
+const sides = c => `fee ${c.fee.toFixed(3)}%` +
+  (c.slip ? ` + slippage ${c.slip.toFixed(2)}%` : "") + " per side";
 const nameOf = c => `${c.label} (${sides(c)})`;
 const roundTrip = c => 2 * (c.fee + c.slip);            // both sides, percent of the position
-const COST = Object.fromEntries(CASES.map(c => [c.key, roundTrip(c)]));   // 0.13 and 0.80
-// The help text under Your fills is built from the same two cases, never typed by hand.
+const COST = Object.fromEntries(CASES.map(c => [c.key, roundTrip(c)]));   // 0.03, 0.13, 0.80
+// The help text under Your fills is built from the same cases, never typed by hand.
 function costHelp() {
   if (typeof document === "undefined") return;
   const el = document.getElementById("costhelp");
   if (!el) return;
   el.textContent = "Raw is the price move. Net is that move minus the round-trip cost, " +
-    "in two cases: " + CASES.map(c => `${roundTrip(c).toFixed(2)}% (${sides(c)})`).join(" and ") +
+    `in ${CASES.length} cases: ` +
+    CASES.map(c => `${roundTrip(c).toFixed(2)}% (${sides(c)})`).join(", ") +
     ". The dollars after each net use the $5 stake and the leverage of that trade.";
 }
 const sgn = x => `${x >= 0 ? "+" : ""}${x.toFixed(2)}%`;
@@ -425,9 +455,12 @@ const sgn = x => `${x >= 0 ? "+" : ""}${x.toFixed(2)}%`;
 // percent is worth stake x leverage x pct / 100 dollars.
 const dollars = (pct, lev) => STAKE * (lev || 10) * pct / 100;
 const money = n => `${n >= 0 ? "+$" : "-$"}${Math.abs(n).toFixed(2)}`;
-const netBoth = (x, lev) => `net ${sgn(x - COST.taker)} (${money(dollars(x - COST.taker, lev))}) ` +
-  `at ${COST.taker.toFixed(2)}% cost, ${sgn(x - COST.project)} ` +
-  `(${money(dollars(x - COST.project, lev))}) at ${COST.project.toFixed(2)}% cost`;
+// The net of a move in every cost case, cheapest case first. Built from CASES, so a new
+// case shows up here without another edit.
+const netAll = (x, lev) => "net " + CASES.map(c => {
+  const rt = roundTrip(c);
+  return `${sgn(x - rt)} (${money(dollars(x - rt, lev))}) at ${rt.toFixed(2)}%`;
+}).join(", ");
 
 const better = (pos, movePct) => movePct === null ? "" :      // is your fill better than the call price?
   (pos.side === "LONG" ? -movePct : movePct) >= 0 ? "better" : "worse";
@@ -498,7 +531,7 @@ function show(coin) {
     const late = p.lateSec === null ? "filled before any call, at the live price"
       : `Filled ${Math.abs(p.lateSec)}s ${p.lateSec >= 0 ? "after" : "before"} the call`;
     const why = p.why ? ` [${p.why}]` : "";
-    return `${p.side} from ${p.px} at ${when} (${sgn(live)} raw, ${netBoth(live, p.lev)})${why}. ` +
+    return `${p.side} from ${p.px} at ${when} (${sgn(live)} raw, ${netAll(live, p.lev)})${why}. ` +
       `${late}; your price is ${Math.abs(p.sigMovePct || 0).toFixed(2)}% ` +
       `${p.signal && p.lateSec !== null ? better(p, p.sigMovePct) : ""} than the call price.`;
   })();
@@ -558,7 +591,7 @@ function show(coin) {
   $("log").innerHTML = S.log.slice(0, 20).map(e => `<tr><td>${new Date(e.t + M).toLocaleTimeString()}</td><td>${Number(e.price)}</td><td>${e.call || "-"}</td><td>${e.right === null ? "skipped" : e.right ? "✅ right" : "❌ wrong"}</td></tr>`).join("");
   $("fills").innerHTML = S.trades.length ? S.trades.slice(0, 15).map(e => {
     const note = e.pnlPct === undefined ? "" :
-      `${sgn(e.pnlPct)} raw, ${netBoth(e.pnlPct, e.lev)}` +
+      `${sgn(e.pnlPct)} raw, ${netAll(e.pnlPct, e.lev)}` +
       (e.lateSec === null ? "" : `, ${Math.abs(e.lateSec)}s ${e.lateSec >= 0 ? "late" : "early"}`) +
       (e.why ? ` — ${e.why}` : "") +
       (typeof e.runPct === "number"
@@ -661,6 +694,12 @@ if (typeof document !== "undefined") {
   fillPicker();
 
   // The scout: watches many markets in the background and lists the loudest signals
+  // Click a market name in a scout table to track it.
+  const linkCoins = tb => {
+    if (!tb) return;
+    tb.querySelectorAll("a[data-coin]").forEach(a => { a.onclick = e => {
+      e.preventDefault(); $("coin").value = a.dataset.coin; $("start").click(); }; });
+  };
   const scan = async () => {
     if (scanning) return;
     scanning = true;
@@ -668,14 +707,24 @@ if (typeof document !== "undefined") {
     try {
       const m = await markets();
       const list = byVolume(m.main, SCAN_MAIN).concat(byVolume(m.xyz, SCAN_XYZ));
-      const rows = [];
+      const rows = [], pays = [], want = S ? goalOf(S) : GOAL_AUTO;
       for (let i = 0; i < list.length; i += 6) {
         const part = await Promise.all(list.slice(i, i + 6).map(async c => {
-          try { return scanRow(c.name, await candles(c.name, 45)); } catch { return null; }
+          try {
+            const k = await candles(c.name, 45);
+            return { name: c.name, row: scanRow(c.name, k), k };
+          } catch { return null; }
         }));
-        part.forEach(r => { if (r) rows.push(r); });
+        part.forEach(x => {
+          if (!x) return;
+          if (x.row) rows.push(x.row);
+          // A market goes in only if it pays the goal AND the model has a call for it.
+          const fit = marketGoal(x.name, x.k, want), sig = callOf(S, x.k);
+          if (fit && sig && sig.call) pays.push({ ...fit, ...sig });
+        });
       }
       rows.sort((a, b) => b.worth - a.worth);
+      pays.sort((a, b) => b.goal - a.goal || b.score - a.score || a.lev - b.lev);
       $("scoutstate").textContent = `(${rows.length} markets, ${new Date().toLocaleTimeString()})`;
       $("scout").innerHTML = rows.slice(0, 25).map(r =>
         `<tr><td><a href="#" data-coin="${r.name}" style="color:#7d9bff">${r.name}</a></td>` +
@@ -683,8 +732,18 @@ if (typeof document !== "undefined") {
         `<td>${r.r5 >= 0 ? "+" : ""}${r.r5.toFixed(2)}%</td><td>${r.move.toFixed(2)}%</td>` +
         `<td>${r.worth.toFixed(3)}%</td></tr>`).join("") ||
         `<tr><td colspan="5">No markets scanned yet.</td></tr>`;
-      $("scout").querySelectorAll("a[data-coin]").forEach(a => { a.onclick = e => {
-        e.preventDefault(); $("coin").value = a.dataset.coin; $("start").click(); }; });
+      linkCoins($("scout"));
+      // The goal scout: the markets that pay the goal now, for the same 45 minutes.
+      const gs = $("goalscout");
+      if (gs) gs.innerHTML = pays.slice(0, 20).map(h =>
+        `<tr><td><a href="#" data-coin="${h.name}" style="color:#7d9bff">${h.name}</a></td>` +
+        `<td>${h.call}</td><td>${h.score}%</td><td>$${h.goal.toFixed(2)}</td>` +
+        `<td>${h.w} min</td><td>${h.lev}X</td><td>${h.pct.toFixed(2)}%</td></tr>`).join("") ||
+        `<tr><td colspan="7">No market pays the goal with a signal now.</td></tr>`;
+      linkCoins(gs);
+      const ge = $("goalscoute");
+      if (ge) ge.textContent = `(${pays.length} of ${rows.length} markets, ` +
+        `${new Date().toLocaleTimeString()})`;
     } catch (e) {
       $("scoutstate").textContent = "(scan failed: " + e.message + ")";
     } finally { scanning = false; }
@@ -722,7 +781,8 @@ if (typeof document !== "undefined") {
   };
 }
 if (typeof module !== "undefined") module.exports = { fresh, pretrain, update, trade, auto,
-  closePos, openPos, takeProfit, scanRow, byVolume, load, windowRun, measureRuns, RUN, COST, netBoth,
-  typicalRun, CASES, roundTrip, nameOf, costHelp,
+  closePos, openPos, takeProfit, scanRow, byVolume, load, windowRun, measureRuns, RUN, COST, netAll,
+  typicalRun, CASES, roundTrip, nameOf, costHelp, sides,
   suggestSl, SL_RATIO, AUTO_MARGIN, AUTO_COST_HEADROOM, WINDOWS, winMin, normalMove, windowPick,
-  p3, stopLoss, goalLine, plan, planGoal, goalRow, goalOf, GOALS, GOAL_AUTO, levCap };
+  p3, stopLoss, goalLine, plan, planGoal, goalRow, goalFit, marketGoal, callOf, goalOf, GOALS,
+  GOAL_AUTO, levCap };
