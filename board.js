@@ -32,9 +32,11 @@ function learn(w, x, up) {           // nudge weights toward what really happene
 // The stake is a constant here: $5. Leverage is not a setting: the model picks it.
 const STAKE = 5;
 const GOALS = [0.5, 1, 1.5, 2, 2.5];        // net dollars above the stake
-const GOAL_DEFAULT = 2.5;
+// The default goal is Auto: the model uses the biggest goal that works now, so the board
+// does not sit idle behind a goal that the stop-loss limit makes unreachable.
+const GOAL_AUTO = 0;
 const LEV_MIN = 1, LEV_MAX = 1000;           // leverage limit
-const CFG = { thr: 60, sl: 0.8, slAuto: true, goal: GOAL_DEFAULT };
+const CFG = { thr: 60, sl: 0.8, slAuto: true, goal: GOAL_AUTO };
 // The default stop loss follows the target: 1.5 times the target price move. So one
 // loss costs 1.5 wins, not 16, which is what a fixed 0.80% stop does against a 0.05%
 // target. The stop box keeps your own value once you change it.
@@ -46,8 +48,9 @@ const AUTO_MARGIN = 0.8;
 // can pay.
 const AUTO_COST_HEADROOM = 1.1;
 const WINDOWS = [5, 10, 20];       // minutes a trade may take to reach its target
-// The goal: the net dollars you want above the stake ($2.50 is the default).
-const goalOf = state => GOALS.includes(+state.cfg.goal) ? +state.cfg.goal : GOAL_DEFAULT;
+// The goal: the net dollars you want above the stake. GOAL_AUTO means the board picks
+// the biggest goal that works now.
+const goalOf = state => GOALS.includes(+state.cfg.goal) ? +state.cfg.goal : GOAL_AUTO;
 // The window the model picks: the one that needs the least leverage for the goal.
 const winMin = state => plan(state).w;
 const suggestSl = pct => Math.min(100, Math.max(0.02, Math.round(SL_RATIO * pct * 1000) / 1000));
@@ -74,7 +77,7 @@ function load(raw) {                 // older saved states have no pos, trades o
   // The multiple box, the leverage box and the window picker are gone. The goal and
   // the model's own window and leverage replace them.
   delete s.cfg.mult; delete s.cfg.targetAuto; delete s.cfg.lev; delete s.cfg.window;
-  s.cfg.goal = goalOf(s);          // a broken or missing goal falls back to $2.50
+  s.cfg.goal = goalOf(s);          // a missing or broken goal falls back to auto
   // States saved before this rule have no flag: their stop follows the target too.
   s.cfg.slAuto = s.cfg.slAuto !== undefined ? !!s.cfg.slAuto : true;
   return s;
@@ -219,6 +222,27 @@ function levCap(goal) {
   return out;
 }
 
+// ONE rule for a goal in one window: the target, its net, the leverage it needs, and
+// whether it fits under the stop-loss limit. plan() and fitsGoal() both use it, so the
+// fit rule is written once.
+function goalRow(goal, w) {
+  const cap = levCap(goal), floor = COST.taker * AUTO_COST_HEADROOM;
+  const reach = typicalRun(CH, w);
+  const pct = reach === null ? null : Math.max(reach * AUTO_MARGIN, floor);
+  const net = pct === null ? null : pct - COST.taker;
+  const lev = net && net > 0 ? Math.ceil(goal * 100 / (STAKE * net)) : null;
+  return { w, reach, pct, net, lev, ok: lev !== null && lev >= LEV_MIN && lev <= cap };
+}
+// Does any window pay this goal with the stop inside the stake? Used by the auto goal.
+const fitsGoal = goal => WINDOWS.some(w => goalRow(goal, w).ok);
+// The goal the plan uses: yours, or for auto the biggest goal that works now.
+function planGoal(state) {
+  const want = goalOf(state);
+  if (want) return want;
+  const ok = GOALS.slice().sort((a, b) => b - a).find(g => fitsGoal(g));
+  return ok !== undefined ? ok : GOALS[0];
+}
+
 // THE PLAN: your dollar goal, the window that pays it, and the leverage that does it.
 // The target is 0.8 of the picked window's normal move, but never under the cost. The
 // leverage is then the smallest one that turns that net move into your goal, rounded
@@ -226,28 +250,37 @@ function levCap(goal) {
 // leverage, so it picks the window with the biggest normal move. If no window pays the
 // goal inside that cap, the plan says so and the board does not open a trade.
 function plan(state, goalPick) {
-  const goal = goalPick !== undefined ? goalPick : goalOf(state);
-  const floor = COST.taker * AUTO_COST_HEADROOM, cap = levCap(goal);
-  const rows = WINDOWS.map(w => {
-    const reach = typicalRun(CH, w);
-    const pct = reach === null ? null : Math.max(reach * AUTO_MARGIN, floor);
-    const net = pct === null ? null : pct - COST.taker;
-    const lev = net && net > 0 ? Math.ceil(goal * 100 / (STAKE * net)) : null;
-    return { w, reach, pct, net, lev, ok: lev !== null && lev >= LEV_MIN && lev <= cap };
-  });
+  const goal = goalPick !== undefined ? goalPick : planGoal(state);
+  const cap = levCap(goal), rows = WINDOWS.map(w => goalRow(goal, w));
   const fit = rows.filter(r => r.ok).sort((a, b) => a.lev - b.lev || a.w - b.w)[0];
   if (fit) return { goal, w: fit.w, reach: fit.reach, lev: fit.lev, fit: true, rows, cap,
     pct: goal * 100 / (STAKE * fit.lev) + COST.taker };
   const best = rows.filter(r => r.reach !== null).sort((a, b) => b.net - a.net)[0];
   return { goal, w: best ? best.w : WINDOWS[0], reach: best ? best.reach : null,
-    lev: cap, fit: false, rows, cap, pct: best && best.pct !== null ? best.pct : floor,
+    lev: cap, fit: false, rows, cap,
+    pct: best && best.pct !== null ? best.pct : COST.taker * AUTO_COST_HEADROOM,
     need: best && best.net > 0 ? Math.ceil(goal * 100 / (STAKE * best.net)) : null };
 }
 
 // What the goal needs, and whether this market can give it now.
 function goalLine(state) {
-  const p = plan(state), head = `Goal $${p.goal.toFixed(2)} net above your $${STAKE.toFixed(2)} stake`;
-  if (p.reach === null) return head + ". Waiting for candles.";
+  const p = plan(state), auto = goalOf(state) === GOAL_AUTO;
+  const head = auto
+    ? `Goal auto: the biggest goal that works now is $${p.goal.toFixed(2)}`
+    : `Goal $${p.goal.toFixed(2)} net above your $${STAKE.toFixed(2)} stake`;
+  if (p.reach === null) return (auto ? "Goal auto: waiting for candles."
+    : head + ". Waiting for candles.");
+  // Auto picked the smallest goal and even that does not fit: say so, and do not call it
+  // the biggest goal that works.
+  if (auto && !p.fit) {
+    if (!(p.rows.some(r => r.net > 0)))
+      return `Goal auto: no goal works now. No window gives more than the ` +
+        `${COST.taker.toFixed(2)}% cost, so any trade loses money.`;
+    return `Goal auto: no goal works now. The best window (${p.w} min) moves ` +
+      `${p.reach.toFixed(2)}%, so even $${p.goal.toFixed(2)} would need ` +
+      `${p.need === null ? "more" : p.need + "X"}, above the ${p.cap}X stop-loss ` +
+      "limit. The board waits for a bigger move.";
+  }
   if (p.fit) return head + `: reachable now. The model picks a ${p.w}-minute window at ` +
     `${p.lev}X, so a ${p.pct.toFixed(2)}% move pays it: ` +
     `${money(dollars(p.pct - COST.taker, p.lev))} net on a $${STAKE.toFixed(2)} stake.`;
@@ -271,8 +304,8 @@ function windowPick(state) {
   return `Normal move by window: ${list}. ` + (p.fit
     ? `The model picks ${p.w} minutes, the window that pays the goal with the least ` +
       `leverage: ${p.lev}X. The stop-loss limit is ${p.cap}X.`
-    : `No window pays a $${p.goal.toFixed(2)} goal with the stop under your $5.00 stake ` +
-      `(limit ${p.cap}X) now, so the board waits.`);
+    : `No window pays ${goalOf(state) === GOAL_AUTO ? "any goal" : `a $${p.goal.toFixed(2)} goal`} ` +
+      `with the stop under your $5.00 stake (limit ${p.cap}X) now, so the board waits.`);
 }
 
 // ONE RULE for take profit: the move that turns the normal move of the picked window
@@ -473,9 +506,9 @@ function show(coin) {
       `${p.signal && p.lateSec !== null ? better(p, p.sigMovePct) : ""} than the call price.`;
   })();
   const tp = takeProfit(S);
-  // The goal buttons show which goal is on.
+  // The goal buttons show which goal is on, including the auto chip.
   document.querySelectorAll(".goalbtn").forEach(b => {
-    b.className = "goalbtn" + (Math.abs(+b.dataset.g - tp.goal) < 1e-9 ? " on" : "");
+    b.className = "goalbtn" + (+b.dataset.g === goalOf(S) ? " on" : "");
   });
   // Same rule for the stop: the stored value and the box follow the target.
   const stop = stopLoss(S), sb = $("sl");
@@ -500,7 +533,7 @@ function show(coin) {
   const wp = $("windows");
   if (wp) wp.textContent = windowPick(S);   // which window can pay the most now
   const gl = $("goal");
-  if (gl) gl.textContent = goalLine(S);     // what the $2.50 net goal needs
+  if (gl) gl.textContent = goalLine(S);     // what the goal needs
   // A target under the round-trip cost cannot pay, whatever the leverage.
   const cw = $("costwarn");
   if (cw) cw.textContent = tp.pct < COST.taker
@@ -609,8 +642,10 @@ if (typeof document !== "undefined") {
     if (!S) return $("now").textContent = "Press Start first.";
     S.cfg.goal = +btn.dataset.g;
     settings();
-    const tp = takeProfit(S), stop = stopLoss(S);
-    save_(`Goal $${tp.goal.toFixed(2)} net above your $${STAKE.toFixed(2)} stake: ` +
+    const tp = takeProfit(S), stop = stopLoss(S), auto = +btn.dataset.g === GOAL_AUTO;
+    save_((auto
+      ? `Goal auto: the board uses the biggest goal that works now, $${tp.goal.toFixed(2)}. `
+      : `Goal $${tp.goal.toFixed(2)} net above your $${STAKE.toFixed(2)} stake: `) +
       (tp.fit
         ? `${tp.win} minutes at ${tp.lev}X, a ${tp.pct.toFixed(2)}% price move. ` +
           `Stop loss ${p3(stop.pct)}%.`
@@ -700,4 +735,4 @@ if (typeof module !== "undefined") module.exports = { fresh, pretrain, update, t
   closePos, openPos, takeProfit, scanRow, byVolume, load, windowRun, measureRuns, RUN, COST, netBoth,
   typicalRun, CASES, roundTrip, nameOf, costHelp,
   suggestSl, SL_RATIO, AUTO_MARGIN, AUTO_COST_HEADROOM, WINDOWS, winMin, normalMove, windowPick,
-  p3, stopLoss, goalLine, plan, goalOf, GOALS, GOAL_DEFAULT, LEV_MAX, levCap };
+  p3, stopLoss, goalLine, plan, planGoal, fitsGoal, goalRow, goalOf, GOALS, GOAL_AUTO, LEV_MAX, levCap };

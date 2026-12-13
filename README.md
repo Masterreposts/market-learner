@@ -38,14 +38,16 @@ If a symbol was learned before, the saved model is reused and the history settin
 | Record only | Nothing opens by itself. You press Buy or Sell, and it records the price at that moment. |
 | Auto paper | The board opens a position when the model score is at or above your limit, and closes it by itself. |
 
-Auto paper settings: **score limit** (default 60%), **profit goal** (default $2.50 net,
-buttons $0.50 to $2.50), **stop loss** (default 1.5 times the target, so it follows the
-target). The model picks the window and the leverage itself.
+Auto paper settings: **score limit** (default 60%), **profit goal** (default **Auto**, the
+biggest goal that works now, plus buttons $0.50 to $2.50), **stop loss** (default 1.5
+times the target, so it follows the target). The model picks the window and the leverage
+itself. Auto is the default because a fixed big goal stops the board from trading when
+the stop-loss limit makes it unreachable.
 
 In Auto paper the board closes a position when any of these happens:
 
-1. The price reaches your take profit.
-2. The price reaches your stop loss.
+1. The price reaches the target of the trade.
+2. The price reaches the stop loss of the trade.
 3. A strong call comes the other way (score at or above your limit).
 
 It checks the price every 20 seconds, so it acts between candles too. After a close it
@@ -57,7 +59,9 @@ Auto paper is still paper: **no order leaves the browser**.
 
 You do not set a take profit level or a leverage. You pick the **net dollars** you want
 above your $5.00 stake: the buttons **$0.50, $1.00, $1.50, $2.00, $2.50**. The board
-then works out the price move and the leverage that pay it. The move must pay the cost
+then works out the price move and the leverage that pay it. The chip **Auto (biggest
+that works)** is on by default: it uses the biggest goal that can trade now, and changes
+as the market changes. Press a dollar button to pin a goal. The move must pay the cost
 first:
 
 ```
@@ -65,6 +69,8 @@ move percent = goal x 100 / (5.00 x leverage) + 0.13
 ```
 
 The target is the price move. The leverage is what turns that move into your goal.
+When a trade opens, the board freezes its target, its stop and its leverage at the fill
+price. The plan can change on the next tick, but the open trade keeps its own numbers.
 
 ### The model picks the window and the leverage
 
@@ -106,8 +112,12 @@ Goal $2.50 net above your $5.00 stake: not reachable now. The best window (20 mi
 would need about 1316X. The biggest goal that works now is $0.50.
 ```
 
-Press a smaller goal button to trade now, or wait for a bigger move. The target never
-falls under the cost, so the amber cost warning does not appear with this rule.
+Press a smaller goal button to trade now, or wait for a bigger move. With the Auto goal
+the line says it in other words: `Goal auto: no goal works now. The best window (5 min)
+moves 0.03%, so even $0.50 would need 770X, above the 435X stop-loss limit.`
+
+The target never falls under the cost, so the amber cost warning does not appear with
+this rule.
 
 ### The board only takes trades it can pay
 
@@ -127,8 +137,8 @@ a smaller goal.`
 
 ### Stop loss: follows the target
 
-A fixed 0.80% stop against a 0.05% target loses 16 wins in one trade. So the default
-stop follows the target:
+A fixed stop is wrong when the target comes from the market. So the default stop follows
+the target:
 
 ```
 stop loss percent = 1.5 x target percent
@@ -140,6 +150,8 @@ The plan stops the leverage where one stop would cost more than your $5.00 stake
 |---|---|---|---|---|
 | $0.50 | 435X | 0.15% | 0.23% | -$5.00 |
 | $1.00 | 358X | 0.19% | 0.28% | -$5.00 |
+| $1.50 | 281X | 0.24% | 0.36% | -$5.00 |
+| $2.00 | 204X | 0.33% | 0.49% | -$4.99 |
 | $2.50 | 128X | 0.52% | 0.78% | -$4.99 |
 
 A lower goal allows more leverage, because the target and the stop are smaller. The
@@ -153,17 +165,17 @@ target, the default) risks -$3.33 at 264X.
 
 When you type your own stop loss, the follower turns off and the line says `(set by
 you)`. The button **Stop follows the target ✓** turns it back on. A stop that is 1.5
-times the target still needs a win rate above 60% to make money before costs, and at a
-small target the stop can sit inside the normal 5-minute move, so it can be hit before
-the target.
+times the target still needs a win rate above 60% to make money before costs, and the
+stop can sit inside the normal move of the picked window, so it can be hit before the
+target.
 
 Read the one loss column before you use this. The stop never costs more than the
 $5.00 stake now, but one loss can still take the whole stake. The backtest could not
 find a level that makes money after costs, so check the net numbers in **Your fills**.
 
-### Why the take profit does not learn
+### Why the target does not learn
 
-The board used to learn a take profit from its own trades. That was tested on 48 hours
+The board used to learn its exit level from its own trades. That was tested on 48 hours
 of one-minute candles for BTC, ETH and xyz:TSLA, with the level learned on the first
 half of the model's calls and tested on the second half. The learned level lost to the
 best fixed level on every market:
@@ -174,13 +186,13 @@ best fixed level on every market:
 | ETH | 0.0148% | 0.0138% | 0.0174% at 0.34% |
 | xyz:TSLA | 0.0085% | 0.0065% | 0.0090% at 0.42% |
 
-(percent per trade, before fees) So the board does not learn a take profit level. You
-choose the goal, and the board turns it into a target.
+(percent per trade, before fees) So the board does not learn an exit level. You choose
+the goal, and the board turns it into a target.
 
 The best single fixed level across the three coins was **0.60%**: mean 0.0168% per
 trade, against 0.0157% at 1.5%. Every level from 0.30% to 0.70% landed within 0.0003%
 of each other, so the exact number matters less than staying in that range. 1.5% is
-ever reached, so it behaves like "no take profit".
+ever reached, so it behaves like "no exit before the window ends".
 
 ### After fees and slippage
 
