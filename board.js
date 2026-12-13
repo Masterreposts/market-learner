@@ -372,7 +372,9 @@ function liveLoad() {
 }
 let LIVE = liveLoad(), LIVE_H = null, LIVE_ERR = "";
 const liveSave = () => { try { localStorage.setItem(LIVE_KEY, JSON.stringify(LIVE)); } catch {} };
+let LIVE_MSG_AT = 0;
 function liveMsg(text) {
+  LIVE_MSG_AT = Date.now();
   if (typeof document === "undefined") return;
   const m = document.getElementById("livemsg");
   if (m) m.textContent = text;
@@ -398,6 +400,7 @@ async function liveCheck() {
     LIVE_ERR = "";
   } catch (e) { LIVE_H = null; LIVE_ERR = e.message || "no signer"; }
   liveShow();
+  if (LIVE_H) liveSync();          // the first check also settles the real positions
   return LIVE_H;
 }
 function liveShow() {
@@ -414,6 +417,18 @@ function liveShow() {
     `max $${(+LIVE_H.maxNotional).toFixed(0)} per order, ${LIVE_H.open.length} real ` +
     `position${LIVE_H.open.length === 1 ? "" : "s"})`;
 }
+// The target and the stop of a real trade, from the real dollars of exposure and the real
+// leverage. The goal stays the goal, and the round trip is the taker cost, because the
+// entry and the close are both market orders.
+function realLevels(t, px, N, lev, goal = t.goal) {
+  const pct = goal * 100 / N + COST.taker;
+  const ratio = t.pct > 0 ? t.stopPct / t.pct : SL_RATIO;
+  const stopPct = Math.min(ratio * pct, 100 / lev, STAKE * 100 / N);   // a stop stops at the margin
+  const up = t.side === "LONG";
+  return { entry: px, pct, stopPct,
+    target: px * (up ? 1 + pct / 100 : 1 - pct / 100),
+    stop: px * (up ? 1 - stopPct / 100 : 1 + stopPct / 100) };
+}
 // A real market order for a trade that just opened. The signer may fill another size and
 // another leverage (it holds both under its caps), so the trade takes its own target and
 // stop from the real fill. Same dollar goal, one trade: the paper plan is replaced.
@@ -426,18 +441,9 @@ async function liveOpen(t) {
     if (!d.ok) throw new Error(d.now || d.error || "the signer refused it");
     const px = +(d.avgPx || d.px || d.mid), N = +(d.notional || 0), lev = +(d.lev || 1);
     if (!(px > 0) || !(N > 0)) throw new Error("the signer gave no fill price or size");
-    // The goal in dollars over the real exposure, plus the real round trip: the entry and
-    // the close are market orders, so both pay the taker cost.
-    const pct = t.goal * 100 / N + COST.taker;
-    // The stop keeps the ratio of the paper trade (1.5 by default, or your own), but one
-    // stop never costs more than the real margin or the $5.00 stake, whichever is smaller.
-    const ratio = t.pct > 0 ? t.stopPct / t.pct : SL_RATIO;
-    const stopPct = Math.min(ratio * pct, 100 / lev, STAKE * 100 / N);
-    const up = t.side === "LONG";
+    const lv = realLevels(t, px, N, lev), pct = lv.pct, stopPct = lv.stopPct;
     t.real = { sz: d.sz, notional: N, lev, px, at: Date.now() };
-    t.entry = px; t.pct = pct; t.stopPct = stopPct;
-    t.target = px * (up ? 1 + pct / 100 : 1 - pct / 100);
-    t.stop = px * (up ? 1 - stopPct / 100 : 1 + stopPct / 100);
+    Object.assign(t, lv);
     t.realOn = false; portSave(); portShow();
     liveMsg(`Real ${t.coin} ${t.side}: ${d.now} ($${N.toFixed(2)} at ${lev}X` +
       (d.capped ? ", held by the caps" : "") + `). Goal $${t.goal.toFixed(2)} needs ` +
@@ -463,6 +469,92 @@ async function liveClose(t) {
   }
   liveShow();
 }
+// A ready board trade for a real position the board does not know: a lost order reply, a
+// page reload, or an order you placed yourself. The entry price comes from the exchange.
+function portAdopt(p, now = Date.now()) {
+  const px = +p.entryPx, N = Math.abs(+p.positionValue || 0), lev = Math.max(1, +p.lev || 1);
+  if (!(px > 0) || !(N > 0)) return null;
+  let goal = GOALS[0];
+  try { if (S) goal = planGoal(S); } catch {}
+  const t = { coin: p.coin, side: +p.szi > 0 ? "LONG" : "SHORT", goal, lev, w: 20,
+    score: null, pct: 0, stopPct: 0, entry: px, openT: now,
+    why: "adopted a real position the board did not have",
+    real: { sz: Math.abs(+p.szi), notional: N, lev, px, at: now, adopted: true } };
+  Object.assign(t, realLevels(t, px, N, lev, goal));
+  PORT.open.push(t); portSave(); portShow();
+  return t;
+}
+// A board trade closed within the last two minutes: its real close may still be in flight,
+// so the check does not adopt it back as a new position.
+const liveSkip = coin => {
+  const t = (LIVE.closed || {})[coin];
+  return !!t && Date.now() - t < 120000;
+};
+function liveSkipSet(coin) {
+  LIVE.closed = LIVE.closed || {}; LIVE.closed[coin] = Date.now(); liveSave();
+}
+let LIVE_SYNCING = false;
+// Compare the real positions with the board's open trades on every check. A real position
+// with no trade is adopted, or closed when the board cannot price it. A trade with no real
+// position is closed here too. The line under the box says what changed.
+async function liveSync() {
+  if (!LIVE.on || !LIVE.tok || LIVE_SYNCING) return null;
+  LIVE_SYNCING = true;
+  const notes = [];
+  let found = 0;
+  try {
+    const d = await liveApi("/positions");
+    const pos = new Map((d.open || []).map(p => [p.coin, p]));
+    found = pos.size;
+    // 1. Every board trade with a real position must still have it, on its own side.
+    for (const t of PORT.open.slice()) {
+      if (!t.real) continue;
+      const p = pos.get(t.coin);
+      if (!p) {
+        if (liveSkip(t.coin)) continue;
+        portClose(t, t.now || t.entry, "no real position: closed outside the board");
+        liveSkipSet(t.coin);
+        notes.push(`${t.coin}: the real position was gone, so the board closed the trade`);
+        continue;
+      }
+      const side = +p.szi > 0 ? "LONG" : "SHORT", N = Math.abs(+p.positionValue || 0);
+      if (side !== t.side) {
+        liveSkipSet(t.coin);
+        portClose(t, t.now || t.entry, "real side did not match: closed by the board");
+        notes.push(`${t.coin}: the real side did not match, so the board closed it`);
+        continue;
+      }
+      // The exchange is the truth about size: the board adopts it and reworks the levels.
+      if (N > 0 && Math.abs(N - t.real.notional) > Math.max(0.5, 0.02 * t.real.notional)) {
+        const lev = Math.max(1, +p.lev || t.real.lev);
+        t.real.notional = N; t.real.lev = lev; t.real.sz = Math.abs(+p.szi); t.real.adopted = true;
+        Object.assign(t, realLevels(t, +p.entryPx || t.entry, N, lev));
+        portSave(); portShow();
+        notes.push(`${t.coin}: the real size is $${N.toFixed(2)}, so the board took it`);
+      }
+      pos.delete(t.coin);
+    }
+    // 2. Every real position must have a board trade. Adopt it, or close it.
+    for (const [coin, p] of pos) {
+      if (liveSkip(coin)) continue;
+      const t = portAdopt(p);
+      if (t) { notes.push(`${coin}: adopted the real position ($${Math.abs(+p.positionValue).toFixed(2)})`); continue; }
+      try {
+        await liveApi("/close", { coin }); liveSkipSet(coin);
+        notes.push(`${coin}: no entry price to plan from, so the board closed it`);
+      } catch (e) { notes.push(`${coin}: could not be adopted or closed (${e.message})`); }
+    }
+  } catch (e) {
+    notes.push(`the check failed: ${e.message}`);
+  } finally { LIVE_SYNCING = false; }
+  if (notes.length) liveMsg(notes.join(". ") + ".");
+  else if (Date.now() - LIVE_MSG_AT > 15000)
+    liveMsg(found ? `${found} real position${found === 1 ? "" : "s"}, and the board matches ` +
+      `${found === 1 ? "it" : "them"}.` : "No real position, and no real trade missing.");
+  portShow();
+  return notes;
+}
+
 async function liveCloseAll() {
   liveMsg("Closing every real position...");
   try {
@@ -550,6 +642,7 @@ async function portTick() {
       else if (now - t.openT > t.w * M) portClose(t, px, "window over, closed at market", now);
     } catch {}
   }
+  if (LIVE.on) await liveSync();     // the real positions must match these open trades
   portShow();
 }
 function portShow() {
@@ -1371,6 +1464,6 @@ if (typeof module !== "undefined") module.exports = { fresh, pretrain, update, t
   MM_POLL, MM_D, MM_MIN_D, MM_ADVERSE, MM_HOLD, MM_MAX_LEAN, MM_STRONG, MAKER, TAKER,
   PORT_MAX, portFresh, portLoad, portOpen, portClose, portShow, portAll: () => PORT,
   LIVE_KEY, LIVE_URL, liveFresh, liveLoad, liveSave, liveApi, liveCheck, liveShow,
-  liveOpen, liveClose, liveCloseAll, liveAll: () => LIVE,
+  liveOpen, liveClose, liveCloseAll, liveSync, realLevels, portAdopt, liveAll: () => LIVE,
   LED_START, LEDGERS, ledgerAdd, ledgerBal, ledgerLoad, ledgersFresh, walletLoad, walletShow,
   WALLET_NETS, walletAll: () => WALLET, ledgerAll: () => LEDGER };

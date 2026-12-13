@@ -310,6 +310,24 @@ What the signer will not do:
 | Token | `SIGNER_TOKEN` on every call | another page cannot order for you |
 | Bind | `127.0.0.1` only | no other computer can reach it |
 
+### The board and the exchange must agree
+
+On every check (every 20 seconds with the portfolio, and when you press **Check the
+signer**) the board asks the signer for the real positions and compares them with its own
+open trades:
+
+| What the check finds | What it does |
+|---|---|
+| a real position, and no board trade | **adopts** it: the entry price, the size and the leverage come from the exchange, and the board plans the target and the stop from them |
+| a real position, and the board trade has another size | takes the real size and works out the target and the stop again |
+| a board trade, and no real position | **closes** the board trade at the last price, because the position is gone |
+| a real position on the other side | closes the board trade, and takes the real position as a new trade on its own side |
+
+So a lost order reply, a page reload or a close you made on Hyperliquid cannot leave a
+real position the board forgot about. The line under the box says what changed. After the
+board closes a real position, the check keeps that coin out for two minutes, so a close
+that is still on its way is not adopted back as a new trade.
+
 Read this before you use it. The real trade gets its own numbers from the real fill:
 
 - The signer may fill another size and another leverage, because it holds the leverage at

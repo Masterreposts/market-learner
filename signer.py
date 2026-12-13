@@ -91,11 +91,23 @@ def mid_of(coin):
 
 
 def positions():
+    """The real positions, with the numbers the board needs to plan a real trade."""
     if not ACCOUNT:
         return []
     st = INFO.user_state(ACCOUNT) or {}
-    return [p for p in st.get("assetPositions", [])
-            if abs(float(p["position"]["szi"])) > 0]
+    out = []
+    for p in st.get("assetPositions", []):
+        pos = p.get("position") or {}
+        szi = float(pos.get("szi") or 0)
+        if abs(szi) <= 0:
+            continue
+        lev = (pos.get("leverage") or {}).get("value") or 1
+        out.append({"coin": pos.get("coin"), "szi": szi,
+                    "entryPx": float(pos.get("entryPx") or 0),
+                    "positionValue": abs(float(pos.get("positionValue") or 0)),
+                    "lev": int(lev),
+                    "upnl": float(pos.get("unrealizedPnl") or 0)})
+    return out
 
 
 def fill_of(res):
@@ -162,12 +174,11 @@ def do_close(body, all_=False):
     out = []
     with LOCK:
         if all_:
-            todo = [(p["position"]["coin"], p["position"]["szi"]) for p in positions()]
+            todo = [(p["coin"], p["szi"]) for p in positions()]
         else:
             if not coin:
                 raise ValueError("coin is missing")
-            szi = [float(p["position"]["szi"]) for p in positions()
-                   if p["position"]["coin"] == coin]
+            szi = [p["szi"] for p in positions() if p["coin"] == coin]
             if not szi:
                 raise ValueError(f"no open position on {coin}")
             todo = [(coin, szi[0])]
@@ -216,8 +227,9 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"ok": True, "network": NET, "account": ACCOUNT or None,
                                         "signer": WALLET.address, "accountValue": float(bal or 0),
                                         "maxNotional": MAX_NOTIONAL, "minNotional": MIN_NOTIONAL,
-                                        "open": [{"coin": p["position"]["coin"],
-                                                  "szi": p["position"]["szi"]} for p in positions()]})
+                                        "open": positions()})
+        if path == "/positions":
+            return self.send_json(200, {"ok": True, "network": NET, "open": positions()})
         name = STATIC.get(path)
         if not name:
             return self.send_json(404, {"error": "not found"})
