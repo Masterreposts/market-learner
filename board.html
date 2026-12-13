@@ -1,0 +1,48 @@
+<!doctype html><meta charset="utf-8"><title>Market Learner</title>
+<style>body{font:15px system-ui;background:#131722;color:#e6e8ee;max-width:720px;margin:24px auto;padding:0 12px}
+input,select,button{font:inherit;padding:6px 10px;margin:0 6px 6px 0;background:#1f2533;color:inherit;border:1px solid #3a4358;border-radius:6px}
+table{width:100%;border-collapse:collapse}td,th{padding:4px;text-align:left;border-bottom:1px solid #2a3142}
+#now{font-size:22px;margin:14px 0}
+#chart{width:100%;height:180px;display:block;background:#0f131f;border:1px solid #2a3142;border-radius:6px;margin-bottom:10px}
+.buy{background:#1d5c3a;border-color:#2f8f5b}.sell{background:#6b2430;border-color:#a33b4b}
+#pos{display:inline-block;margin-left:4px;color:#cbd3e6}
+h3{font-size:15px;margin:18px 0 4px;color:#9aa5bd}
+#msg{color:#9aa5bd;font-size:13px;margin-bottom:6px;min-height:16px}
+#auto{margin:4px 0 10px;color:#cbd3e6}#auto label{margin-right:8px;white-space:nowrap}#auto input{width:64px}
+#reach{font-size:13px;color:#9aa5bd}#reach.warn{color:#e6b450}#costwarn{font-size:13px;color:#e6b450}#windows{font-size:13px;color:#9aa5bd}#goal{font-size:13px;color:#cbd3e6}
+#tpshow{color:#9aa5bd;font-size:13px}
+#goalrow{margin-top:4px}
+.goalbtn{padding:2px 8px;font-size:13px}.goalbtn.on{background:#1d5c3a;border-color:#2f8f5b}
+#slauto{padding:2px 8px;font-size:13px}#slauto.on{background:#1d5c3a;border-color:#2f8f5b}</style>
+<h2>Market Learner</h2>
+<p>Predicts only. It sends no orders and needs no wallet. Buy and Sell record your own fills.</p>
+<input id="coin" value="BTC" size="10">
+<select id="pick"><option value="">pick a market…</option></select>
+<select id="hours"><option value="1">Learn last 1h</option><option value="3" selected>Learn last 3h</option><option value="12">Learn last 12h</option></select>
+<button id="start">Start</button><button id="stop">Stop</button><button id="reset">Forget this coin</button>
+<div id="now">Press Start.</div>
+<canvas id="chart" height="180"></canvas>
+<div><button id="buy" class="buy">Buy</button><button id="sell" class="sell">Sell</button><span id="pos"></span></div>
+<div id="msg"></div>
+<div id="auto">Mode
+<select id="mode"><option value="off">Record only (I press Buy/Sell)</option><option value="auto">Auto paper (it opens and closes)</option></select>
+<label>Score ≥ <input id="thr" type="number" value="60" min="50" max="99" style="width:64px">%</label>
+<label>Stop loss <input id="sl" type="number" value="0.8" step="0.01" style="width:64px">%</label><button id="slauto">Stop follows the target ✓</button>
+<div id="goalrow">Profit goal, net above your $5.00 stake:
+<button class="goalbtn" data-g="0.5">$0.50</button><button class="goalbtn" data-g="1">$1.00</button><button class="goalbtn" data-g="1.5">$1.50</button><button class="goalbtn" data-g="2">$2.00</button><button class="goalbtn" data-g="2.5">$2.50</button></div>
+<div><span id="tpshow"></span></div>
+<div><span id="costwarn"></span></div>
+<div><span id="windows"></span></div>
+<div><span id="goal"></span></div>
+<div><span id="reach"></span></div></div>
+</div>
+<div id="stats"></div>
+<h3>Model calls</h3>
+<table><thead><tr><th>Made at</th><th>Price</th><th>Call</th><th>Result</th></tr></thead><tbody id="log"></tbody></table>
+<h3>Your fills</h3>
+<p id="costhelp" style="color:#9aa5bd;font-size:13px;margin:0 0 4px"></p>
+<table><thead><tr><th>Time</th><th>Side</th><th>Price</th><th>Note</th></tr></thead><tbody id="fills"></tbody></table>
+<h3>Scout: other markets <span id="scoutstate">(not scanned yet)</span></h3>
+<p style="color:#9aa5bd;font-size:13px;margin:0 0 4px">Bull = price pushing up, bear = price pushing down. Worth = the typical 5-minute move, so you can compare markets. Click a name to track it.</p>
+<table><thead><tr><th>Market</th><th>Call</th><th>5-min</th><th>Typical 5-min</th><th>Worth</th></tr></thead><tbody id="scout"></tbody></table>
+<script src="board.js"></script>

@@ -1,0 +1,292 @@
+# Market Learner
+
+A browser extension that learns from recent Hyperliquid prices, predicts short-term direction and checks its own calls. It places **no trades** and needs **no wallet or private key**.
+
+## Install (Chrome, Edge or Brave on a computer)
+
+1. Unzip `market-learner.zip`.
+2. Open `chrome://extensions`.
+3. Turn on **Developer mode**.
+4. Click **Load unpacked** and select the `market-learner` folder.
+5. Click the extension's icon to open the dashboard.
+
+## Use
+
+1. Type a symbol (`BTC`, `HYPE`, or a stock perp such as `xyz:TSLA`).
+   Stock and commodity perps need the `xyz:` prefix. They come from a separate
+   Hyperliquid market, so the plain name (`TSLA`) gives no data.
+2. Choose how much history to learn from: 1h, 3h or 12h.
+3. Press **Start** and keep the tab open.
+
+| Button | What it does |
+|---|---|
+| Start | Loads or trains the model, then predicts live |
+| Stop | Stops predicting |
+| Buy | Opens a paper LONG, or closes a paper SHORT, at the price now |
+| Sell | Opens a paper SHORT, or closes a paper LONG, at the price now |
+| Forget this coin | Deletes what was learned for that symbol |
+
+The chart shows the last 120 one-minute candles and your open position. The table
+under **Your fills** lists your closed paper trades and their result.
+
+If a symbol was learned before, the saved model is reused and the history setting is ignored. Press **Forget this coin** to retrain.
+
+## Two modes
+
+| Mode | What happens |
+|---|---|
+| Record only | Nothing opens by itself. You press Buy or Sell, and it records the price at that moment. |
+| Auto paper | The board opens a position when the model score is at or above your limit, and closes it by itself. |
+
+Auto paper settings: **score limit** (default 60%), **profit goal** (default $2.50 net,
+buttons $0.50 to $2.50), **stop loss** (default 1.5 times the target, so it follows the
+target). The model picks the window and the leverage itself.
+
+In Auto paper the board closes a position when any of these happens:
+
+1. The price reaches your take profit.
+2. The price reaches your stop loss.
+3. A strong call comes the other way (score at or above your limit).
+
+It checks the price every 20 seconds, so it acts between candles too. After a close it
+waits 5 minutes before it opens again, so it does not re-enter on the same call.
+
+Auto paper is still paper: **no order leaves the browser**.
+
+### Profit goal: dollars above your stake
+
+You do not set a take profit level or a leverage. You pick the **net dollars** you want
+above your $5.00 stake: the buttons **$0.50, $1.00, $1.50, $2.00, $2.50**. The board
+then works out the price move and the leverage that pay it. The move must pay the cost
+first:
+
+```
+move percent = goal x 100 / (5.00 x leverage) + 0.13
+```
+
+The target is the price move. The leverage is what turns that move into your goal.
+
+### The model picks the window and the leverage
+
+The model measures the **normal move** of 5, 10 and 20 minutes: the median of the best
+move of every window of that length in recent candles. Then it uses this rule:
+
+1. **Target:** 0.8 of the normal move of the picked window, but never under 1.1 times
+the 0.13% round-trip cost.
+2. **Leverage:** the smallest one that turns that net move into your goal, rounded up.
+3. **Window:** the one that needs the least leverage for the goal.
+
+The leverage also has a limit from the stop loss. The stop is 1.5 times the target, so a
+bigger leverage makes the stop cost more dollars. The plan stops the leverage where one
+stop would cost more than your $5.00 stake:
+
+```
+leverage limit = (5.00 / 1.5 - goal) x 100 / (5.00 x 0.13)
+```
+
+With the $5.00 stake and the 0.13% cost that is about 435X for the $0.50 goal and 128X
+for the $2.50 goal. So one loss never costs more than the stake.
+
+The line under the goal buttons says what the model did:
+
+```
+Goal $0.50 net above your $5.00 stake: the model picks 20 minutes at 264X, so the
+target is a 0.17% price move ($2.22 before costs). Stop loss 0.25% (1.5 times the
+target, the default) risks -$3.33 at 264X.
+```
+
+### When the goal is not reachable
+
+If no window pays the goal inside the stop-loss limit, the board does **not** open a
+trade. It says so and names the biggest goal that does work now:
+
+```
+Goal $2.50 net above your $5.00 stake: not reachable now. The best window (20 min) moves
+0.21%, so the most you can make inside the 128X stop-loss limit is +$0.24, and $2.50
+would need about 1316X. The biggest goal that works now is $0.50.
+```
+
+Press a smaller goal button to trade now, or wait for a bigger move. The target never
+falls under the cost, so the amber cost warning does not appear with this rule.
+
+### The board only takes trades it can pay
+
+The board opens a trade only when the market can give the goal. It measures the
+**normal move** of the picked window and says whether the target sits inside it:
+
+```
+Normal 20-minute move for BTC: 0.21%. The 0.17% target is inside it, so the board will
+hunt for it.
+```
+
+The target is always 0.8 of the normal move, so it is inside it by design. The goal and
+the stop-loss limit decide whether a trade opens. A refused trade says why: `No trade: a
+$2.50 goal needs more than this market gives now (the 20-minute window moves 0.21%,
+with the stop under your $5.00 stake, limit 128X). The board waits for a bigger move or
+a smaller goal.`
+
+### Stop loss: follows the target
+
+A fixed 0.80% stop against a 0.05% target loses 16 wins in one trade. So the default
+stop follows the target:
+
+```
+stop loss percent = 1.5 x target percent
+```
+
+The plan stops the leverage where one stop would cost more than your $5.00 stake:
+
+| Goal | Stop-loss limit | Target at the limit | Default stop | One loss |
+|---|---|---|---|---|
+| $0.50 | 435X | 0.15% | 0.23% | -$5.00 |
+| $1.00 | 358X | 0.19% | 0.28% | -$5.00 |
+| $2.50 | 128X | 0.52% | 0.78% | -$4.99 |
+
+A lower goal allows more leverage, because the target and the stop are smaller. The
+target line shows both, so you see the stop before you trade:
+
+```
+Goal $0.50 net above your $5.00 stake: the model picks 20 minutes at 264X, so the
+target is a 0.17% price move ($2.22 before costs). Stop loss 0.25% (1.5 times the
+target, the default) risks -$3.33 at 264X.
+```
+
+When you type your own stop loss, the follower turns off and the line says `(set by
+you)`. The button **Stop follows the target ✓** turns it back on. A stop that is 1.5
+times the target still needs a win rate above 60% to make money before costs, and at a
+small target the stop can sit inside the normal 5-minute move, so it can be hit before
+the target.
+
+Read the one loss column before you use this. The stop never costs more than the
+$5.00 stake now, but one loss can still take the whole stake. The backtest could not
+find a level that makes money after costs, so check the net numbers in **Your fills**.
+
+### Why the take profit does not learn
+
+The board used to learn a take profit from its own trades. That was tested on 48 hours
+of one-minute candles for BTC, ETH and xyz:TSLA, with the level learned on the first
+half of the model's calls and tested on the second half. The learned level lost to the
+best fixed level on every market:
+
+| Coin | Learned | Fixed 1.5% | Best fixed |
+|---|---|---|---|
+| BTC | 0.0269% | 0.0271% | 0.0298% at 0.64% |
+| ETH | 0.0148% | 0.0138% | 0.0174% at 0.34% |
+| xyz:TSLA | 0.0085% | 0.0065% | 0.0090% at 0.42% |
+
+(percent per trade, before fees) So the board does not learn a take profit level. You
+choose the goal, and the board turns it into a target.
+
+The best single fixed level across the three coins was **0.60%**: mean 0.0168% per
+trade, against 0.0157% at 1.5%. Every level from 0.30% to 0.70% landed within 0.0003%
+of each other, so the exact number matters less than staying in that range. 1.5% is
+ever reached, so it behaves like "no take profit".
+
+### After fees and slippage
+
+`node backtest_costs.js` reruns the same test with a fee and a slippage on both sides,
+for fixed take profits from 0.30% to 1.50%. Costs are taken from `paper_scalper.py`
+(fee 0.30% + slippage 0.10% per side = 0.80% round trip) and from Hyperliquid's base
+taker fee (0.045% + 0.02% slippage per side = 0.13% round trip).
+
+Every level lost money in both cases. The take profit is reached in only about 4% of
+trades at 0.30%, so the result is close to the 5-minute close, and the best mean is
+about +0.017% per trade before costs. A round trip of 0.13% is already 8 times larger
+than that. Levels above about 0.70% are never reached, so they all give the same loss.
+
+The board still measures how far each trade ran inside the picked window, and a fill
+shows it: `best 0.45% in 20 min`. That measurement is independent of when the
+trade closed. Trades from before this measurement existed are dropped on load, because
+they can never get a run.
+
+## Buy and Sell (paper fills)
+
+These buttons send **no order**. They record what you say you got.
+
+- A fill uses the **live price at the moment you press**, not the price in the call.
+- If you are late, the position line tells you how many seconds late you were and
+  how far your price is from the call price (better or worse).
+- A LONG shows its result against the live price. Sell closes it and moves it to
+  **Your fills**, with the result in percent and how late your entry was.
+- The position line and **Your fills** show the result twice: **raw**, the price move,
+  and **net**, the move minus a round-trip cost. The two cost cases live in
+  `board.js` (`CASES`): 0.13% (taker fee 0.045% + slippage 0.02% per side) and 0.80%
+  (fee 0.30% + slippage 0.10% per side). `backtest_costs.js` imports the same cases,
+  and the help text on the page is built from them, so the board and the backtest
+  cannot use different costs.
+- Beside each net there is the money: the $5 stake times the leverage of that trade
+  times the percent. A 0.02% net at 10X is `+$0.01`; a 0.65% net loss is `-$3.25`.
+  The board keeps the leverage it opened the trade with, so older fills keep their
+  own dollars when the plan changes. These costs only change what is shown. They do
+  not change when a position opens or closes, so the take profit and stop loss are
+  still raw price levels.
+- Fills and the open position are saved per symbol, so they survive a page reload.
+
+To trade for real, place the order on Hyperliquid yourself and press the same button
+to record your fill. Read the section below before you connect a wallet.
+
+## A real wallet (not added)
+
+This board is record-only, by choice. It holds no wallet and no key.
+
+1. Place the order yourself on the Hyperliquid site or app.
+2. Press **Buy** or **Sell** here to record the fill at the live price.
+3. Watch the result in the position line and in **Your fills**.
+
+If you later want the board to send orders, you would need a Hyperliquid API wallet key
+that can trade but cannot withdraw, stored only in this browser. Ask before you add it:
+a key in an extension can still lose money.
+
+## How it works
+
+1. **Data:** finished 1-minute candles from Hyperliquid's public API.
+2. **Inputs:** 1, 5 and 15-minute price changes, distance from the 20-minute average, up/down strength, volume and candle range.
+3. **Model:** a small online logistic regression.
+4. **Call:** UP if the score is above 55%, DOWN if below 45%, otherwise NO CALL.
+5. **Self-check:** after 5 minutes it compares the price with the call and adjusts its weights.
+
+## Paper trading bot
+
+`paper_scalper.py` is a separate paper trader. It buys a dip against a 30-sample
+moving average, then sells on take-profit or stop-loss. It also places no real orders.
+
+1. Put the symbols you want in `COINS` at the top of the file: coins as `BTC`,
+   stock and commodity perps as `xyz:TSLA`, `xyz:NVDA`, `xyz:GOLD`.
+2. Run `python3 paper_scalper.py`. Stop with Ctrl+C.
+3. Trades go to `paper_trades.csv`.
+
+Prices come from Hyperliquid's `metaAndAssetCtxs` call on two markets: the main
+one for coins, and the `xyz` one for stocks and commodities.
+
+## Other markets and the scout
+
+**Pick a market** from the list next to the symbol box. It holds the 80 coins and the
+80 stock or commodity perps with the most volume. Clicking a name starts tracking it.
+You can still type a symbol yourself.
+
+**Scout: other markets** sits under **Your fills**. While the board runs, it reads
+45 minutes of candles for the top 25 coins and the top 15 stock or commodity perps,
+every minute. For each market it shows:
+
+| Column | Meaning |
+|---|---|
+| Call | bull = the 1, 5 and 15-minute pushes are up, bear = down, quiet = mixed |
+| 5-min | the price change in the last 5 minutes |
+| Typical 5-min | the average size of a 5-minute move for that market |
+| Worth | Call strength x typical move. The best row is the most worth watching |
+
+The list is sorted by **Worth**. Click a name to track that market.
+
+## Reading the results
+
+- Compare **Right %** with **Always guessing one direction**. If it isn't clearly higher over several hundred calls, it has shown no useful skill.
+- Calls made each minute overlap, so they are not independent evidence.
+- The score shown is not a proven probability.
+- A correct direction can still lose money after fees and slippage.
+
+## Limits
+
+- The learning loop was tested only on artificial data, not on live data or in a browser. Stock symbols are untested.
+- Gaps (sleeping computer, lost connection) can cause some predictions to go unchecked.
+- One to three hours of history is very little.
+- This is an experiment, not financial advice.

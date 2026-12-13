@@ -1,0 +1,4 @@
+{"manifest_version":3,"name":"Market Learner (predictions only)","version":"1.0",
+ "action":{"default_title":"Open Market Learner"},
+ "background":{"service_worker":"bg.js"},
+ "host_permissions":["https://api.hyperliquid.xyz/*"]}
