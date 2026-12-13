@@ -474,13 +474,13 @@ async function liveClose(t) {
 function portAdopt(p, now = Date.now()) {
   const px = +p.entryPx, N = Math.abs(+p.positionValue || 0), lev = Math.max(1, +p.lev || 1);
   if (!(px > 0) || !(N > 0)) return null;
-  let goal = GOALS[0];
-  try { if (S) goal = planGoal(S); } catch {}
-  const t = { coin: p.coin, side: +p.szi > 0 ? "LONG" : "SHORT", goal, lev, w: 20,
-    score: null, pct: 0, stopPct: 0, entry: px, openT: now,
-    why: "adopted a real position the board did not have",
+  // An adopted position keeps its own exit rule. It gets no target and no stop, so the
+  // board can never close it at a stop you never chose. It closes only when you press
+  // Close on its row, or when the real position is already gone.
+  const t = { coin: p.coin, side: +p.szi > 0 ? "LONG" : "SHORT", goal: null, lev, w: 20,
+    score: null, pct: 0, stopPct: 0, entry: px, openT: now, own: true, target: null, stop: null,
+    why: "adopted a real position you entered; the board will not close it",
     real: { sz: Math.abs(+p.szi), notional: N, lev, px, at: now, adopted: true } };
-  Object.assign(t, realLevels(t, px, N, lev, goal));
   PORT.open.push(t); portSave(); portShow();
   return t;
 }
@@ -519,16 +519,24 @@ async function liveSync() {
       }
       const side = +p.szi > 0 ? "LONG" : "SHORT", N = Math.abs(+p.positionValue || 0);
       if (side !== t.side) {
+        if (t.own) {          // your own trade: follow the exchange and leave it open
+          t.side = side; t.real.sz = Math.abs(+p.szi);
+          portSave(); portShow();
+          notes.push(`${t.coin}: you flipped it, so the board took the real side`);
+          pos.delete(t.coin);
+          continue;
+        }
         liveSkipSet(t.coin);
         portClose(t, t.now || t.entry, "real side did not match: closed by the board");
         notes.push(`${t.coin}: the real side did not match, so the board closed it`);
         continue;
       }
-      // The exchange is the truth about size: the board adopts it and reworks the levels.
+      // The exchange is the truth about size. Your own trade keeps its own exit rule, so
+      // only its size follows; a trade the board opened gets its target and stop reworked.
       if (N > 0 && Math.abs(N - t.real.notional) > Math.max(0.5, 0.02 * t.real.notional)) {
         const lev = Math.max(1, +p.lev || t.real.lev);
         t.real.notional = N; t.real.lev = lev; t.real.sz = Math.abs(+p.szi); t.real.adopted = true;
-        Object.assign(t, realLevels(t, +p.entryPx || t.entry, N, lev));
+        if (!t.own) Object.assign(t, realLevels(t, +p.entryPx || t.entry, N, lev));
         portSave(); portShow();
         notes.push(`${t.coin}: the real size is $${N.toFixed(2)}, so the board took it`);
       }
@@ -555,6 +563,25 @@ async function liveSync() {
   return notes;
 }
 
+// Close a real position the board adopted from your own entry. You decide the exit, so the
+// board sends the close only when you press the button.
+async function closeOwn(coin) {
+  const t = PORT.open.find(x => x.coin === coin && x.own);
+  if (!t) return null;
+  liveMsg(`Closing the real ${coin}...`);
+  try {
+    const d = await liveApi("/close", { coin });
+    if (!d.ok) throw new Error((d.closed && d.closed[0] && d.closed[0].now) || d.error || "refused");
+    liveSkipSet(coin);
+    portClose(t, t.now || t.entry, "closed by you");
+    liveMsg(`Real ${coin} closed: ${d.closed[0] ? d.closed[0].now : "done"}.`);
+    return true;
+  } catch (e) {
+    liveMsg(`Close failed on ${coin}: ${e.message}. Close it on Hyperliquid.`);
+    return false;
+  }
+}
+
 async function liveCloseAll() {
   liveMsg("Closing every real position...");
   try {
@@ -577,7 +604,7 @@ function portLoad() {
   let raw = null;
   try { raw = JSON.parse(localStorage.getItem(PORT_KEY)); } catch {}
   const p = raw && Array.isArray(raw.open) ? raw : portFresh();
-  p.open = p.open.filter(t => t && t.coin && t.entry && t.target && t.stop);
+  p.open = p.open.filter(t => t && t.coin && t.entry && (t.own || (t.target && t.stop)));
   p.done = Array.isArray(p.done) ? p.done.slice(0, PORT_DONE_MAX) : [];
   return p;
 }
@@ -621,7 +648,9 @@ function portClose(t, px, why, now = Date.now()) {
     real: t.real ? t.real.notional : null });
   PORT.done.length = Math.min(PORT.done.length, PORT_DONE_MAX);
   portSave();
-  if (t.real) liveClose(t);          // close the real position too, when it has one
+  // A real position the board opened is closed here too, and the check skips it for two
+  // minutes so the close still on its way is not adopted back. Your own trade is yours.
+  if (t.real && !t.own) { liveSkipSet(t.coin); liveClose(t); }
   return `Closed ${t.coin} ${t.side} at ${px}: ${money(net)}`;
 }
 // Check the open trades against fresh 1-minute candles. Stop before target: one candle
@@ -636,6 +665,7 @@ async function portTick() {
       const hi = Math.max(...w.map(b => +b.h)), lo = Math.min(...w.map(b => +b.l));
       const px = +k[k.length - 1].c;
       t.now = px; t.moved = (px / t.entry - 1) * 100 * (t.side === "LONG" ? 1 : -1);
+      if (t.own) continue;      // your own trade: the board does not close it, and it has no stop
       const up = t.side === "LONG";
       if (up ? lo <= t.stop : hi >= t.stop) portClose(t, t.stop, "stop loss", now);
       else if (up ? hi >= t.target : lo <= t.target) portClose(t, t.target, "goal reached", now);
@@ -654,9 +684,15 @@ function portShow() {
     `<tr><td>${t.coin}${t.real ? " <span class=\"hint\">real</span>" : ""}</td><td>${t.side}</td>` +
     `<td>${new Date(t.openT).toLocaleTimeString()}</td>` +
     `<td>${pxS(t.entry)}</td><td>${t.now ? pxS(t.now) : "…"}</td>` +
-    `<td>$${t.goal.toFixed(2)}</td><td>${pxS(t.target)}</td><td>${pxS(t.stop)}</td>` +
-    `<td>${t.moved === undefined || Math.abs(t.moved) < 0.005 ? "0.00%" : sgn(t.moved)}</td></tr>`).join("") ||
-    `<tr><td colspan="9">No open trade. It opens one when a market from the goal scout pays.</td></tr>`;
+    `<td>${t.goal ? "$" + t.goal.toFixed(2) : "-"}</td>` +
+    `<td>${t.own ? "you exit" : pxS(t.target)}</td><td>${t.own ? "-" : pxS(t.stop)}</td>` +
+    `<td>${t.moved === undefined || Math.abs(t.moved) < 0.005 ? "0.00%" : sgn(t.moved)}</td>` +
+    `<td>${t.own ? `<button class="goalbtn" data-closecoin="${t.coin}">Close</button>` : ""}</td></tr>`).join("") ||
+    `<tr><td colspan="10">No open trade. It opens one when a market from the goal scout pays.</td></tr>`;
+  open.onclick = e => {        // one listener, set again on every draw
+    const b = e.target.closest("button[data-closecoin]");
+    if (b) closeOwn(b.dataset.closecoin);
+  };
   done.innerHTML = PORT.done.map(d =>
     `<tr><td>${new Date(d.closeT).toLocaleTimeString()}</td>` +
     `<td>${d.coin}${d.real ? " <span class=\"hint\">real</span>" : ""}</td><td>${d.side}</td>` +
@@ -1462,8 +1498,9 @@ if (typeof module !== "undefined") module.exports = { fresh, pretrain, update, t
   goalOf, GOALS, GOAL_AUTO, levCap, LEV_MAX, PLAN,
   mmFresh, mmLoad, mmBook, mmVol, mmPlan, mmStep, mmMoney,
   MM_POLL, MM_D, MM_MIN_D, MM_ADVERSE, MM_HOLD, MM_MAX_LEAN, MM_STRONG, MAKER, TAKER,
-  PORT_MAX, portFresh, portLoad, portOpen, portClose, portShow, portAll: () => PORT,
+  PORT_MAX, portFresh, portLoad, portOpen, portClose, portShow, portTick, portAll: () => PORT,
   LIVE_KEY, LIVE_URL, liveFresh, liveLoad, liveSave, liveApi, liveCheck, liveShow,
-  liveOpen, liveClose, liveCloseAll, liveSync, realLevels, portAdopt, liveAll: () => LIVE,
+  liveOpen, liveClose, liveCloseAll, liveSync, realLevels, portAdopt, closeOwn,
+  liveAll: () => LIVE,
   LED_START, LEDGERS, ledgerAdd, ledgerBal, ledgerLoad, ledgersFresh, walletLoad, walletShow,
   WALLET_NETS, walletAll: () => WALLET, ledgerAll: () => LEDGER };

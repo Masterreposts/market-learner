@@ -318,10 +318,16 @@ open trades:
 
 | What the check finds | What it does |
 |---|---|
-| a real position, and no board trade | **adopts** it: the entry price, the size and the leverage come from the exchange, and the board plans the target and the stop from them |
+| a real position, and no board trade | **adopts** it: the entry price, the size and the leverage come from the exchange. It keeps **its own exit rule**: the board gives it no target and no stop |
 | a real position, and the board trade has another size | takes the real size and works out the target and the stop again |
 | a board trade, and no real position | **closes** the board trade at the last price, because the position is gone |
-| a real position on the other side | closes the board trade, and takes the real position as a new trade on its own side |
+| a real position on the other side of a board trade | closes the board trade and takes the real position as a new trade on its own side. For an adopted trade the board follows the exchange and leaves it open |
+
+An adopted position is yours, not the board's. The board never closes it at a stop you did
+not choose: it has no stop and no target, its window does not run, and the table shows
+`you exit`. It closes in two ways only: you press **Close** on its row (the board sends a
+market close and records it), or the real position is already gone, because you closed it
+on Hyperliquid.
 
 So a lost order reply, a page reload or a close you made on Hyperliquid cannot leave a
 real position the board forgot about. The line under the box says what changed. After the
