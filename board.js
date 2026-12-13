@@ -267,6 +267,8 @@ function callOf(state, k) {
   return { call: p > 0.55 ? "UP" : p < 0.45 ? "DOWN" : null,
     score: Math.round(100 * Math.max(p, 1 - p)) };
 }
+// The same words as the scout table. "quiet" means no call, so the board would refuse it.
+const callWord = call => call === "UP" ? "bull" : call === "DOWN" ? "bear" : "quiet";
 
 // THE PLAN: your dollar goal, the window that pays it, and the leverage that does it.
 // The target is 0.8 of the picked window's normal move, but never under the cost. The
@@ -737,7 +739,8 @@ if (typeof document !== "undefined") {
       const gs = $("goalscout");
       if (gs) gs.innerHTML = pays.slice(0, 20).map(h =>
         `<tr><td><a href="#" data-coin="${h.name}" style="color:#7d9bff">${h.name}</a></td>` +
-        `<td>${h.call}</td><td>${h.score}%</td><td>$${h.goal.toFixed(2)}</td>` +
+        `<td>${h.call === "UP" ? "🟢" : "🔴"} ${callWord(h.call)}</td>` +
+        `<td>${h.score}%</td><td>$${h.goal.toFixed(2)}</td>` +
         `<td>${h.w} min</td><td>${h.lev}X</td><td>${h.pct.toFixed(2)}%</td></tr>`).join("") ||
         `<tr><td colspan="7">No market pays the goal with a signal now.</td></tr>`;
       linkCoins(gs);
@@ -784,5 +787,5 @@ if (typeof module !== "undefined") module.exports = { fresh, pretrain, update, t
   closePos, openPos, takeProfit, scanRow, byVolume, load, windowRun, measureRuns, RUN, COST, netAll,
   typicalRun, CASES, roundTrip, nameOf, costHelp, sides,
   suggestSl, SL_RATIO, AUTO_MARGIN, AUTO_COST_HEADROOM, WINDOWS, winMin, normalMove, windowPick,
-  p3, stopLoss, goalLine, plan, planGoal, goalRow, goalFit, marketGoal, callOf, goalOf, GOALS,
-  GOAL_AUTO, levCap };
+  p3, stopLoss, goalLine, plan, planGoal, goalRow, goalFit, marketGoal, callOf, callWord,
+  goalOf, GOALS, GOAL_AUTO, levCap };

@@ -299,9 +299,10 @@ The list is sorted by **Worth**. Click a name to track that market.
 **Goal scout: markets that pay the goal now** sits under the scout. It reads the same
 45 minutes of candles and lists only the markets where the plan can pay your goal with
 the stop under your $5.00 stake **and** the model has a call. With the Auto goal it
-shows the biggest goal that pays on each market. The table shows the call, the score,
-the goal, the window, the leverage and the price move. Click a name to track that market
-and trade it.
+shows the biggest goal that pays on each market. The table shows the call (bull, bear or
+quiet), the score, the goal, the window, the leverage and the price move. A quiet market
+has no call, so the board would refuse it, and it is not listed. Click a name to track
+that market and trade it.
 
 The score on another market uses the weights the model learned for the coin you track,
 so it is a rough signal, not a tested one. The first scan after Start can be empty,
