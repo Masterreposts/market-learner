@@ -1,5 +1,5 @@
 <!doctype html><meta charset="utf-8"><title>Market Learner</title>
-<style>body{font:15px system-ui;background:#131722;color:#e6e8ee;max-width:720px;margin:24px auto;padding:0 12px}
+<style>body{font:15px system-ui;background:#131722;color:#e6e8ee;max-width:880px;margin:24px auto;padding:0 12px}
 input,select,button{font:inherit;padding:6px 10px;margin:0 6px 6px 0;background:#1f2533;color:inherit;border:1px solid #3a4358;border-radius:6px}
 table{width:100%;border-collapse:collapse}td,th{padding:4px;text-align:left;border-bottom:1px solid #2a3142}
 #now{font-size:22px;margin:14px 0}
@@ -13,9 +13,16 @@ h3{font-size:15px;margin:18px 0 4px;color:#9aa5bd}
 #tpshow{color:#9aa5bd;font-size:13px}
 #goalrow{margin-top:4px}
 .goalbtn{padding:2px 8px;font-size:13px}.goalbtn.on{background:#1d5c3a;border-color:#2f8f5b}
-#slauto{padding:2px 8px;font-size:13px}#slauto.on{background:#1d5c3a;border-color:#2f8f5b}</style>
+#slauto{padding:2px 8px;font-size:13px}#slauto.on{background:#1d5c3a;border-color:#2f8f5b}
+.wrap{overflow-x:auto}#mmreadtb td{font-size:13px}#mmnow{font-size:13px;color:#cbd3e6;margin:6px 0}#mmrules div{font-size:13px}
+.yes{color:#59d18d}.no{color:#e6b450}#mmstat{font-size:13px;color:#9aa5bd}#mmmsg{font-size:13px;color:#cbd3e6;min-height:16px}
+.hint{color:#9aa5bd;font-size:12px}#wstat{font-size:13px;color:#9aa5bd}.ledstart{width:70px!important}</style>
 <h2>Market Learner</h2>
-<p>Predicts only. It sends no orders and needs no wallet. Buy and Sell record your own fills.</p>
+<p>Predicts only. It sends no orders and holds no key. Buy and Sell record your own fills.</p>
+<h3>Wallet: one account, three ledgers <span id="wstat">(no address yet)</span></h3>
+<p class="hint" style="margin:0 0 4px">One Hyperliquid account holds the money. Each section keeps its own ledger below: its own start, its own closed trades and its own balance. The board only reads the account value. It sends no order.</p>
+<div><input id="waddr" placeholder="0x... account address" size="34"><select id="wnet"><option value="mainnet">Mainnet</option><option value="testnet">Testnet</option></select></div>
+<div class="wrap"><table><thead><tr><th>Section</th><th>Start</th><th>Closed</th><th>Net</th><th>Balance</th></tr></thead><tbody id="wledgers"></tbody></table></div>
 <input id="coin" value="BTC" size="10">
 <select id="pick"><option value="">pick a market…</option></select>
 <select id="hours"><option value="1">Learn last 1h</option><option value="3" selected>Learn last 3h</option><option value="12">Learn last 12h</option></select>
@@ -42,10 +49,25 @@ h3{font-size:15px;margin:18px 0 4px;color:#9aa5bd}
 <h3>Your fills</h3>
 <p id="costhelp" style="color:#9aa5bd;font-size:13px;margin:0 0 4px"></p>
 <table><thead><tr><th>Time</th><th>Side</th><th>Price</th><th>Note</th></tr></thead><tbody id="fills"></tbody></table>
-<h3>Scout: other markets <span id="scoutstate">(not scanned yet)</span></h3>
-<p style="color:#9aa5bd;font-size:13px;margin:0 0 4px">Bull = price pushing up, bear = price pushing down. Worth = the typical 5-minute move, so you can compare markets. Click a name to track it.</p>
-<table><thead><tr><th>Market</th><th>Call</th><th>5-min</th><th>Typical 5-min</th><th>Worth</th></tr></thead><tbody id="scout"></tbody></table>
+<h3>Portfolio: trades on markets that pay the goal <span id="portstate">(not started)</span></h3>
+<p style="color:#9aa5bd;font-size:13px;margin:0 0 4px">Paper only. The goal scout below finds markets that pay your goal now. This dashboard opens one trade at a time on the best of them, then closes it at the goal (take profit) or at the stop. Each trade uses your $5.00 stake. More trades at the same time later: set PORT_MAX in board.js (1 now, 4 means one trade plus three extra).</p>
+<div><span id="portslots"></span></div>
+<h3>Open trades <span id="portmsg"></span></h3>
+<div class="wrap"><table><thead><tr><th>Market</th><th>Side</th><th>Opened</th><th>In</th><th>Now</th><th>Goal</th><th>Target</th><th>Stop</th><th>Move</th></tr></thead><tbody id="portopen"></tbody></table></div>
+<h3>Closed trades</h3>
+<div class="wrap"><table><thead><tr><th>Closed</th><th>Market</th><th>Side</th><th>In</th><th>Out</th><th>Why</th><th>Net</th></tr></thead><tbody id="portdone"></tbody></table></div>
 <h3>Goal scout: markets that pay the goal now <span id="goalscoute">(not scanned yet)</span></h3>
-<p style="color:#9aa5bd;font-size:13px;margin:0 0 4px">Same 45 minutes of candles as the scout above. A market is listed when the plan can pay the goal with the stop under your $5.00 stake and the model has a call for it. Auto uses the biggest goal that pays. Click a name to track it.</p>
-<table><thead><tr><th>Market</th><th>Call</th><th>Score</th><th>Goal</th><th>Window</th><th>Leverage</th><th>Target</th></tr></thead><tbody id="goalscout"></tbody></table>
+<p style="color:#9aa5bd;font-size:13px;margin:0 0 4px">Same 45 minutes of candles as the portfolio scan. A market is listed when the plan can pay the goal with the stop under your $5.00 stake and the model has a call for it. Auto uses the biggest goal that pays. Click a name to track it.</p>
+<div class="wrap"><table><thead><tr><th>Market</th><th>Call</th><th>Score</th><th>Goal</th><th>Window</th><th>Leverage</th><th>Target</th></tr></thead><tbody id="goalscout"></tbody></table></div>
+<h3>Market maker: read the book <span id="mmstate">(off)</span></h3>
+<p style="color:#9aa5bd;font-size:13px;margin:0 0 6px">Paper only. The board reads the live order book and the last trades, then acts as if you had a limit order on both sides of the mid. It sends no order. Press Maker on after Start.</p>
+<div><button id="mmon">Maker on</button><span id="mmstat"></span></div>
+<div id="mmmsg"></div>
+<div class="wrap"><table><tbody id="mmreadtb"></tbody></table></div>
+<div id="mmnow"></div>
+<div id="mmrules"></div>
+<h3>Your resting quotes (paper)</h3>
+<div class="wrap"><table><thead><tr><th>Bid</th><th>Ask</th><th>Inventory</th></tr></thead><tbody id="mmquotes"></tbody></table></div>
+<h3>Maker round trips</h3>
+<div class="wrap"><table><thead><tr><th>Time</th><th>Side</th><th>In</th><th>Out</th><th>Net</th><th>How</th></tr></thead><tbody id="mmtrips"></tbody></table></div>
 <script src="board.js"></script>

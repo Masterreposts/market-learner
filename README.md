@@ -65,10 +65,12 @@ as the market changes. Press a dollar button to pin a goal. The move must pay th
 first:
 
 ```
-move percent = goal x 100 / (5.00 x leverage) + 0.13
+move percent = goal x 100 / (5.00 x leverage) + 0.03
 ```
 
-The target is the price move. The leverage is what turns that move into your goal.
+The target is the price move. The leverage is what turns that move into your goal. The
+plan uses the **maker cost** of 0.03% round trip, because you enter and exit with a limit
+order. Every fill still shows the net at the taker cost of 0.13% as well.
 When a trade opens, the board freezes its target, its stop and its leverage at the fill
 price. The plan can change on the next tick, but the open trade keeps its own numbers.
 
@@ -78,7 +80,7 @@ The model measures the **normal move** of 5, 10 and 20 minutes: the median of th
 move of every window of that length in recent candles. Then it uses this rule:
 
 1. **Target:** 0.8 of the normal move of the picked window, but never under 1.1 times
-the 0.13% round-trip cost.
+the 0.03% maker round trip.
 2. **Leverage:** the smallest one that turns that net move into your goal, rounded up.
 3. **Window:** the one that needs the least leverage for the goal.
 
@@ -87,23 +89,23 @@ bigger leverage makes the stop cost more dollars. The plan stops the leverage wh
 stop would cost more than your $5.00 stake:
 
 ```
-leverage limit = (5.00 / 1.5 - goal) x 100 / (5.00 x 0.13)
+leverage limit = (5.00 / 1.5 - goal) x 100 / (5.00 x 0.03)
 ```
 
-With the $5.00 stake and the 0.13% cost that is about 435X for the $0.50 goal and 128X
-for the $2.50 goal. So one loss never costs more than the stake.
+The top is also held at 1000X. So the limit is 1000X for the $0.50, $1.00 and $1.50
+goals, 884X for $2.00 and 555X for $2.50. One loss never costs more than the stake.
 
 Without leverage no goal is reachable. At 1X the move that pays the goal must also pay
-the cost, so $0.50 needs 10.13% and $2.50 needs 50.13%. The normal 20-minute move on BTC
+the cost, so $0.50 needs 10.03% and $2.50 needs 50.03%. The normal 20-minute move on BTC
 is about 0.2%. Leverage does not create profit: it makes a small move worth dollars, and
 it makes a loss worth dollars in the same way.
 
 The line under the goal buttons says what the model did:
 
 ```
-Goal $0.50 net above your $5.00 stake: the model picks 20 minutes at 264X, so the
-target is a 0.17% price move ($2.22 before costs). Stop loss 0.25% (1.5 times the
-target, the default) risks -$3.33 at 264X.
+Goal $0.50 net above your $5.00 stake: the model picks 20 minutes at 136X, so the
+target is a 0.10% price move ($0.71 before costs). Stop loss 0.16% (1.5 times the
+target, the default) risks -$1.06 at 136X.
 ```
 
 ### When the goal is not reachable
@@ -113,13 +115,13 @@ trade. It says so and names the biggest goal that does work now:
 
 ```
 Goal $2.50 net above your $5.00 stake: not reachable now. The best window (20 min) moves
-0.21%, so the most you can make inside the 128X stop-loss limit is +$0.24, and $2.50
-would need about 1316X. The biggest goal that works now is $0.50.
+0.13%, so the most you can make inside the 555X stop-loss limit is +$2.05, and $2.50
+would need about 676X. The biggest goal that works now is $2.00.
 ```
 
 Press a smaller goal button to trade now, or wait for a bigger move. With the Auto goal
 the line says it in other words: `Goal auto: no goal works now. The best window (5 min)
-moves 0.03%, so even $0.50 would need 770X, above the 435X stop-loss limit.`
+moves 0.02%, so even $0.50 would need 3333X, above the 1000X stop-loss limit.`
 
 The target never falls under the cost, so a win can always pay it.
 
@@ -129,14 +131,14 @@ The board opens a trade only when the market can give the goal. It measures the
 **normal move** of the picked window and says whether the target sits inside it:
 
 ```
-Normal 20-minute move for BTC: 0.21%. The 0.17% target is inside it, so the board will
+Normal 20-minute move for BTC: 0.13%. The 0.10% target is inside it, so the board will
 hunt for it.
 ```
 
 The target is always 0.8 of the normal move, so it is inside it by design. The goal and
 the stop-loss limit decide whether a trade opens. A refused trade says why: `No trade: a
-$2.50 goal needs more than this market gives now (the 20-minute window moves 0.21%,
-with the stop under your $5.00 stake, limit 128X). The board waits for a bigger move or
+$2.50 goal needs more than this market gives now (the 20-minute window moves 0.13%,
+with the stop under your $5.00 stake, limit 555X). The board waits for a bigger move or
 a smaller goal.`
 
 ### Stop loss: follows the target
@@ -152,19 +154,19 @@ The plan stops the leverage where one stop would cost more than your $5.00 stake
 
 | Goal | Stop-loss limit | Target at the limit | Default stop | One loss |
 |---|---|---|---|---|
-| $0.50 | 435X | 0.15% | 0.23% | -$5.00 |
-| $1.00 | 358X | 0.19% | 0.28% | -$5.00 |
-| $1.50 | 281X | 0.24% | 0.36% | -$5.00 |
-| $2.00 | 204X | 0.33% | 0.49% | -$4.99 |
-| $2.50 | 128X | 0.52% | 0.78% | -$4.99 |
+| $0.50 | 1000X | 0.04% | 0.06% | -$3.00 |
+| $1.00 | 1000X | 0.05% | 0.075% | -$3.75 |
+| $1.50 | 1000X | 0.06% | 0.09% | -$4.50 |
+| $2.00 | 884X | 0.08% | 0.11% | -$4.99 |
+| $2.50 | 555X | 0.12% | 0.18% | -$5.00 |
 
 A lower goal allows more leverage, because the target and the stop are smaller. The
 target line shows both, so you see the stop before you trade:
 
 ```
-Goal $0.50 net above your $5.00 stake: the model picks 20 minutes at 264X, so the
-target is a 0.17% price move ($2.22 before costs). Stop loss 0.25% (1.5 times the
-target, the default) risks -$3.33 at 264X.
+Goal $0.50 net above your $5.00 stake: the model picks 20 minutes at 136X, so the
+target is a 0.10% price move ($0.71 before costs). Stop loss 0.16% (1.5 times the
+target, the default) risks -$1.06 at 136X.
 ```
 
 When you type your own stop loss, the follower turns off and the line says `(set by
@@ -256,6 +258,21 @@ If you later want the board to send orders, you would need a Hyperliquid API wal
 that can trade but cannot withdraw, stored only in this browser. Ask before you add it:
 a key in an extension can still lose money.
 
+### One wallet, three ledgers
+
+Sub-accounts need $100,000 of volume on the master account, so the board does not use
+them. One account holds the money, and the board keeps a **ledger for each section**:
+scalper, portfolio and market maker.
+
+- Put the account address in the **Wallet** box at the top. The board reads the account
+  value from Hyperliquid. The call is public, so no key is needed.
+- Each ledger has its own **start** dollars, its own closed trades and its own balance.
+  A close pays the net of that trade into the ledger of its section.
+- The line beside the box compares the three balances with the account value, so you can
+  see which section earns and which one loses.
+- The ledgers are bookkeeping. They do not split the money on the exchange, and they do
+  not change the real balance.
+
 ## How it works
 
 1. **Data:** finished 1-minute candles from Hyperliquid's public API.
@@ -283,20 +300,19 @@ one for coins, and the `xyz` one for stocks and commodities.
 80 stock or commodity perps with the most volume. Clicking a name starts tracking it.
 You can still type a symbol yourself.
 
-**Scout: other markets** sits under **Your fills**. While the board runs, it reads
-45 minutes of candles for the top 25 coins and the top 15 stock or commodity perps,
-every minute. For each market it shows:
+**Portfolio: trades on markets that pay the goal** sits under **Your fills**. It
+reads 45 minutes of candles for the top 25 coins and the top 15 stock or commodity
+perps, every minute. It takes the best market from the goal scout and opens a paper
+trade on it by itself. It closes that trade at the goal (take profit), at the stop, or
+when the trade's window is over. Each trade uses the $5.00 stake and costs the maker
+rate. The dashboard shows the open trade with its target, stop and move, and every
+closed trade with its net dollars.
 
-| Column | Meaning |
-|---|---|
-| Call | bull = the 1, 5 and 15-minute pushes are up, bear = down, quiet = mixed |
-| 5-min | the price change in the last 5 minutes |
-| Typical 5-min | the average size of a 5-minute move for that market |
-| Worth | Call strength x typical move. The best row is the most worth watching |
+One trade runs at a time now. To run more trades at the same time, change `PORT_MAX`
+at the top of the portfolio code in `board.js`: `1` is one trade, `4` is one trade plus
+three extra.
 
-The list is sorted by **Worth**. Click a name to track that market.
-
-**Goal scout: markets that pay the goal now** sits under the scout. It reads the same
+**Goal scout: markets that pay the goal now** sits under the portfolio. It reads the same
 45 minutes of candles and lists only the markets where the plan can pay your goal with
 the stop under your $5.00 stake **and** the model has a call. With the Auto goal it
 shows the biggest goal that pays on each market. The table shows the call (bull, bear or
@@ -308,6 +324,52 @@ The score on another market uses the weights the model learned for the coin you 
 so it is a rough signal, not a tested one. The first scan after Start can be empty,
 because the model has no weights until it has learned.
 
+## Market maker (paper)
+
+The section **Market maker: read the book** sits at the bottom of the page. It works like
+a maker on an exchange, and it sends **no order**.
+
+A maker does not guess the direction. It rests a buy order a little under the mid price
+and a sell order a little over it. If both fill, it earns the gap. The danger is that a
+fill is often a sign that the price is moving, and then the second order fills worse than
+the first. So the board makes markets only when four things are true:
+
+| Rule | What it wants | Why |
+|---|---|---|
+| Book spread | tight against the normal 1-minute move | a wide book means a move is already running |
+| Book lean | under nine to one | a one-sided book means buyers or sellers are in a hurry |
+| Speed | the 1-minute move is not above 1.5 times its own recent average | a speeding market fills you on the wrong side |
+| Model call | not strong (below 70%) | a strong bull or bear call means one side of your book gets picked off |
+
+All four must pass. The last rule is the money: the quote distance is
+
+```
+distance = 1 x the 1-minute move, and never under 0.03%
+```
+
+so both fills earn `2 x distance`, the maker fee takes 0.03% round trip, and the board
+assumes the price runs half the distance against you after a fill. That leaves
+`distance - 0.03%` per round trip. With a distance of 0.03% it is zero, so the board
+does not make a market then.
+
+Press **Maker on**:
+
+1. It reads the book and the last trades every 3 seconds.
+2. It shows the bid, the ask, the spread, the lean, the speed, the call and the edge.
+3. It prints the rule it is failing, so you can see why it waits.
+4. When all rules pass, it rests a paper bid and ask at the mid and waits for a trade
+   to print through one of them.
+5. When one side fills, it holds that inventory and rests the exit quote two distances
+   away. If the exit does not fill in 5 minutes, or the price runs three distances
+   against it, it closes at the market and pays the taker cost. That close is how a
+   maker really loses.
+
+The table **Maker round trips** shows each paper round trip: the prices in and out, the
+net after the maker fee (or the taker cost for a forced close), and how it ended.
+
+Start with Maker on and watch the round trips. A maker earns a few cents per trade, so
+50 round trips is the smallest number that tells you anything.
+
 ## Reading the results
 
 - Compare **Right %** with **Always guessing one direction**. If it isn't clearly higher over several hundred calls, it has shown no useful skill.
@@ -318,6 +380,8 @@ because the model has no weights until it has learned.
 ## Limits
 
 - The learning loop was tested only on artificial data, not on live data or in a browser. Stock symbols are untested.
+- The maker has not filled a live round trip in testing. Its quote, fill and close code was checked on made-up books only.
+- The maker refuses often: a real book leans past nine to one or the model is loud. That is the rule, not a fault.
 - Gaps (sleeping computer, lost connection) can cause some predictions to go unchecked.
 - One to three hours of history is very little.
 - This is an experiment, not financial advice.

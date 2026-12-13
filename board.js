@@ -3,7 +3,7 @@ const RUN = AHEAD * 60000;               // fixed window to measure a trade's ru
 const API = "https://api.hyperliquid.xyz/info";
 const SCAN_MAIN = 25, SCAN_XYZ = 15;     // markets the scout watches, by volume
 let timer = null, S = null, run = 0, CH = [], COIN = "BTC";
-let MARKETS = null, scanTimer = null, scanning = false;
+let MARKETS = null, scanTimer = null, scanning = false, portTimer = null;
 const mean = a => a.reduce((x, y) => x + y, 0) / a.length;
 
 // Market facts the model looks at, using only candles up to index i
@@ -35,7 +35,7 @@ const GOALS = [0.5, 1, 1.5, 2, 2.5];        // net dollars above the stake
 // The default goal is Auto: the model uses the biggest goal that works now, so the board
 // does not sit idle behind a goal that the stop-loss limit makes unreachable.
 const GOAL_AUTO = 0;
-const LEV_MIN = 1;                           // the lowest leverage the plan may pick
+const LEV_MIN = 1, LEV_MAX = 1000;           // the leverage range the plan may pick
 const CFG = { thr: 60, sl: 0.8, slAuto: true, goal: GOAL_AUTO };
 // The default stop loss follows the target: 1.5 times the target price move. So one
 // loss costs 1.5 wins, not 16, which is what a fixed 0.80% stop does against a 0.05%
@@ -204,17 +204,17 @@ const normalMove = state => typicalRun(CH, winMin(state));   // for the picked w
 
 // A stop that costs more than the stake is not a risk you can take, so the plan caps the
 // leverage. The stop is SL_RATIO times the target, so:
-//   stake x lev x stop / 100 <= stake  ->  lev <= (stake / SL_RATIO - goal) x 100 / (stake x cost)
-// With the $5.00 stake and the 0.13% cost that is about 435X for the $0.50 goal and
-// 128X for the $2.50 goal. A bigger leverage would put the stop loss above the stake.
+//   stake x lev x stop / 100 <= stake  ->  lev <= (stake / SL_RATIO - goal) x 100 / (stake x plan cost)
+// A bigger leverage would put the stop loss above the stake. LEV_MAX holds the top at
+// 1000X, so a small goal cannot run past it.
 function levCap(goal) {
   const room = STAKE / SL_RATIO - (goal || 0);
   const cap = room <= 0 ? LEV_MIN
-    : Math.max(LEV_MIN, Math.floor(room * 100 / (STAKE * COST.taker)));
+    : Math.max(LEV_MIN, Math.min(LEV_MAX, Math.floor(room * 100 / (STAKE * PLAN))));
   // The stop is rounded to 3 decimals, so check the rounded stop and step down if the
   // rounded value costs more than the stake.
   const risk = lev => {
-    const stop = Math.round(SL_RATIO * (goal * 100 / (STAKE * lev) + COST.taker) * 1000) / 1000;
+    const stop = Math.round(SL_RATIO * (goal * 100 / (STAKE * lev) + PLAN) * 1000) / 1000;
     return STAKE * lev * stop / 100;
   };
   let out = cap;
@@ -226,10 +226,10 @@ function levCap(goal) {
 // whether it fits under the stop-loss limit. plan() and the auto goal both use it, so
 // the fit rule is written once.
 function goalRow(goal, w, k = CH) {
-  const cap = levCap(goal), floor = COST.taker * AUTO_COST_HEADROOM;
+  const cap = levCap(goal), floor = PLAN * AUTO_COST_HEADROOM;
   const reach = typicalRun(k, w);
   const pct = reach === null ? null : Math.max(reach * AUTO_MARGIN, floor);
-  const net = pct === null ? null : pct - COST.taker;
+  const net = pct === null ? null : pct - PLAN;
   const lev = net && net > 0 ? Math.ceil(goal * 100 / (STAKE * net)) : null;
   return { w, reach, pct, net, lev, ok: lev !== null && lev >= LEV_MIN && lev <= cap };
 }
@@ -248,8 +248,8 @@ function goalFit(name, k, goal) {
   const fit = WINDOWS.map(w => goalRow(goal, w, k)).filter(r => r.ok)
     .sort((a, b) => a.lev - b.lev || a.w - b.w)[0];
   if (!fit) return null;
-  const pct = goal * 100 / (STAKE * fit.lev) + COST.taker;
-  return { name, goal, w: fit.w, lev: fit.lev, pct, net: pct - COST.taker };
+  const pct = goal * 100 / (STAKE * fit.lev) + PLAN;
+  return { name, goal, w: fit.w, lev: fit.lev, pct, net: pct - PLAN };
 }
 // The best goal a market pays now: your pinned goal, or the biggest that works.
 function marketGoal(name, k, want) {
@@ -267,8 +267,191 @@ function callOf(state, k) {
   return { call: p > 0.55 ? "UP" : p < 0.45 ? "DOWN" : null,
     score: Math.round(100 * Math.max(p, 1 - p)) };
 }
-// The same words as the scout table. "quiet" means no call, so the board would refuse it.
+// The same words as the goal scout table. "quiet" means no call, so the board would refuse it.
 const callWord = call => call === "UP" ? "bull" : call === "DOWN" ? "bear" : "quiet";
+
+// ---------- WALLET AND LEDGERS ----------
+// One Hyperliquid account holds the money. The board keeps a ledger for each section,
+// so each section has its own start, its own closed trades and its own balance. The
+// ledgers are bookkeeping only: they read the account value and never move funds.
+const WALLET_KEY = "ml:wallet", LEDGER_KEY = "ml:ledgers";
+const WALLET_NETS = { mainnet: "https://api.hyperliquid.xyz/info",
+  testnet: "https://api.hyperliquid-testnet.xyz/info" };
+const LED_START = 20;                 // dollars each ledger starts with
+const LEDGERS = [
+  { id: "scalper", name: "Scalper", hint: "your Buy/Sell fills and auto paper" },
+  { id: "portfolio", name: "Portfolio", hint: "trades the goal scout finds" },
+  { id: "maker", name: "Market maker", hint: "resting quotes" }];
+const walletFresh = () => ({ addr: "", net: "mainnet" });
+const ledgersFresh = () => Object.fromEntries(LEDGERS.map(l => [l.id, { start: LED_START, net: 0, n: 0 }]));
+function jsonIn(key, make) {
+  try { const o = JSON.parse(localStorage.getItem(key));
+    return o && typeof o === "object" ? o : make(); } catch { return make(); }
+}
+const walletLoad = () => { const w = jsonIn(WALLET_KEY, walletFresh);
+  return { addr: /^0x[0-9a-f]{40}$/i.test(w.addr || "") ? w.addr : "",
+    net: w.net === "testnet" ? "testnet" : "mainnet" }; };
+function ledgerLoad() {
+  const raw = jsonIn(LEDGER_KEY, ledgersFresh), out = ledgersFresh();
+  LEDGERS.forEach(l => { const r = raw[l.id];
+    if (r) out[l.id] = { start: +r.start || 0, net: +r.net || 0, n: +r.n || 0 }; });
+  return out;
+}
+let WALLET = walletLoad(), LEDGER = ledgerLoad();
+let walletVal = null, walletErr = "";
+const walletSave = () => { try { localStorage.setItem(WALLET_KEY, JSON.stringify(WALLET)); } catch {} };
+const ledgerSave = () => { try { localStorage.setItem(LEDGER_KEY, JSON.stringify(LEDGER)); } catch {} };
+// A closed trade pays into the ledger of its own section.
+function ledgerAdd(id, net) {
+  const l = LEDGER[id];
+  if (!l || !isFinite(net)) return;
+  l.net = Math.round((l.net + net) * 100) / 100; l.n += 1;
+  ledgerSave(); walletShow();
+}
+const ledgerBal = id => LEDGER[id] ? LEDGER[id].start + LEDGER[id].net : 0;
+// Read the account value of the one wallet. No key and no order: this call is public.
+async function walletRead() {
+  if (!WALLET.addr) { walletVal = null; walletErr = ""; walletShow(); return; }
+  try {
+    const res = await fetch(WALLET_NETS[WALLET.net], { method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ type: "clearinghouseState", user: WALLET.addr }) });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    const d = await res.json();
+    walletVal = +(((d || {}).marginSummary || {}).accountValue || 0);
+    walletErr = "";
+  } catch (e) { walletVal = null; walletErr = e.message; }
+  walletShow();
+}
+function walletShow() {
+  if (typeof document === "undefined") return;
+  const tb = document.getElementById("wledgers"), st = document.getElementById("wstat");
+  if (!tb) return;
+  if (!tb.dataset.built) {          // build the rows once, so typing a start keeps the focus
+    tb.innerHTML = LEDGERS.map(l =>
+      `<tr><td>${l.name}<br><span class="hint">${l.hint}</span></td>` +
+      `<td>$<input class="ledstart" data-id="${l.id}" type="number" step="1" min="0" value="${LEDGER[l.id].start}"></td>` +
+      `<td id="wn_${l.id}"></td><td id="wv_${l.id}"></td><td id="wb_${l.id}"></td></tr>`).join("");
+    tb.dataset.built = "1";
+    tb.querySelectorAll("input.ledstart").forEach(inp => {
+      inp.onchange = () => { LEDGER[inp.dataset.id].start = Math.max(0, +inp.value || 0);
+        ledgerSave(); walletShow(); };
+    });
+  }
+  LEDGERS.forEach(l => {
+    const e = LEDGER[l.id];
+    const n = document.getElementById("wn_" + l.id);
+    if (n) n.textContent = `${e.n} closed`;
+    const v = document.getElementById("wv_" + l.id);
+    if (v) { v.textContent = money(e.net); v.className = e.net >= 0 ? "yes" : "no"; }
+    const b = document.getElementById("wb_" + l.id);
+    if (b) b.textContent = "$" + (e.start + e.net).toFixed(2);
+  });
+  if (!st) return;
+  const sum = LEDGERS.reduce((a, l) => a + ledgerBal(l.id), 0);
+  st.textContent = !WALLET.addr
+    ? "(no address yet)"
+    : walletErr ? `(read failed: ${walletErr})`
+      : walletVal === null ? "(reading the account...)"
+        : `Account $${walletVal.toFixed(2)} on ${WALLET.net}: ledgers $${sum.toFixed(2)} ` +
+          (Math.abs(walletVal - sum) < 0.01 ? "match it."
+            : `${walletVal > sum ? "under" : "over"} it by $${Math.abs(walletVal - sum).toFixed(2)}.`);
+}
+
+// ---------- PORTFOLIO (paper) ----------
+// The goal scout finds markets that pay the goal now. The portfolio opens a paper trade
+// on the best of them by itself, and closes it at the goal (take profit) or at the stop.
+// One trade at a time for now. Set PORT_MAX to 4 for one trade plus three extra.
+const PORT_MAX = 1;
+const PORT_KEY = "ml:portfolio";
+const PORT_DONE_MAX = 30;
+const portFresh = () => ({ open: [], done: [] });
+function portLoad() {
+  let raw = null;
+  try { raw = JSON.parse(localStorage.getItem(PORT_KEY)); } catch {}
+  const p = raw && Array.isArray(raw.open) ? raw : portFresh();
+  p.open = p.open.filter(t => t && t.coin && t.entry && t.target && t.stop);
+  p.done = Array.isArray(p.done) ? p.done.slice(0, PORT_DONE_MAX) : [];
+  return p;
+}
+let PORT = portFresh();
+PORT = portLoad();
+function portSave() {
+  try { localStorage.setItem(PORT_KEY, JSON.stringify(PORT)); } catch {}
+}
+
+// Open one paper trade on a goal-scout market. Only when a slot is free and the market
+// has no open trade. The plan is frozen at the fill: target, stop and leverage stay.
+function portOpen(h, now = Date.now()) {
+  if (!h || !h.px || PORT.open.length >= PORT_MAX) return false;
+  if (PORT.open.some(t => t.coin === h.name)) return false;
+  const side = h.call === "UP" ? "LONG" : "SHORT";
+  const pct = h.pct, stopPct = suggestSl(pct);
+  const up = side === "LONG";
+  PORT.open.push({ coin: h.name, side, goal: h.goal, lev: h.lev, w: h.w, score: h.score,
+    pct, stopPct, entry: h.px, openT: now,
+    target: h.px * (up ? 1 + pct / 100 : 1 - pct / 100),
+    stop: h.px * (up ? 1 - stopPct / 100 : 1 + stopPct / 100),
+    why: `${callWord(h.call)} call at ${h.score}%` });
+  portSave();
+  return true;
+}
+// Close one paper trade at a price. Net is the move minus the maker round-trip cost,
+// in dollars at the leverage the trade opened with. A loss never goes past the stake.
+function portClose(t, px, why, now = Date.now()) {
+  const move = (px / t.entry - 1) * 100 * (t.side === "LONG" ? 1 : -1);
+  const net = Math.max(-STAKE, dollars(move - PLAN, t.lev));
+  ledgerAdd("portfolio", net);
+  PORT.open = PORT.open.filter(x => x !== t);
+  PORT.done.unshift({ coin: t.coin, side: t.side, entry: t.entry, exit: px, why, closeT: now, net, move });
+  PORT.done.length = Math.min(PORT.done.length, PORT_DONE_MAX);
+  portSave();
+  return `Closed ${t.coin} ${t.side} at ${px}: ${money(net)}`;
+}
+// Check the open trades against fresh 1-minute candles. Stop before target: one candle
+// can touch both prices, and the worse price is the safe assumption for paper.
+async function portTick() {
+  const now = Date.now();
+  for (const t of PORT.open.slice()) {
+    try {
+      const k = await candles(t.coin, Math.max(30, Math.ceil((now - t.openT) / M) + 3));
+      const w = k.filter(b => b.t + M > t.openT);
+      if (!w.length) continue;
+      const hi = Math.max(...w.map(b => +b.h)), lo = Math.min(...w.map(b => +b.l));
+      const px = +k[k.length - 1].c;
+      t.now = px; t.moved = (px / t.entry - 1) * 100 * (t.side === "LONG" ? 1 : -1);
+      const up = t.side === "LONG";
+      if (up ? lo <= t.stop : hi >= t.stop) portClose(t, t.stop, "stop loss", now);
+      else if (up ? hi >= t.target : lo <= t.target) portClose(t, t.target, "goal reached", now);
+      else if (now - t.openT > t.w * M) portClose(t, px, "window over, closed at market", now);
+    } catch {}
+  }
+  portShow();
+}
+function portShow() {
+  if (typeof document === "undefined") return;
+  const open = document.getElementById("portopen"), done = document.getElementById("portdone");
+  const st = document.getElementById("portstate"), sl = document.getElementById("portslots");
+  if (!open || !done) return;
+  open.innerHTML = PORT.open.map(t =>
+    `<tr><td>${t.coin}</td><td>${t.side}</td>` +
+    `<td>${new Date(t.openT).toLocaleTimeString()}</td>` +
+    `<td>${pxS(t.entry)}</td><td>${t.now ? pxS(t.now) : "…"}</td>` +
+    `<td>$${t.goal.toFixed(2)}</td><td>${pxS(t.target)}</td><td>${pxS(t.stop)}</td>` +
+    `<td>${t.moved === undefined || Math.abs(t.moved) < 0.005 ? "0.00%" : sgn(t.moved)}</td></tr>`).join("") ||
+    `<tr><td colspan="9">No open trade. It opens one when a market from the goal scout pays.</td></tr>`;
+  done.innerHTML = PORT.done.map(d =>
+    `<tr><td>${new Date(d.closeT).toLocaleTimeString()}</td><td>${d.coin}</td><td>${d.side}</td>` +
+    `<td>${pxS(d.entry)}</td><td>${pxS(d.exit)}</td><td>${d.why}</td>` +
+    `<td class="${d.net >= 0 ? "yes" : "no"}">${money(d.net)}</td></tr>`).join("") ||
+    `<tr><td colspan="7">No closed trade yet.</td></tr>`;
+  const sum = PORT.done.reduce((a, d) => a + d.net, 0);
+  if (st) st.textContent = `(${PORT.open.length} of ${PORT_MAX} slots used, ` +
+    `${PORT.done.length} closed, ${money(sum)} net)`;
+  if (sl) sl.textContent = PORT_MAX > 1
+    ? `${PORT_MAX} trades can run at the same time.`
+    : "One trade at a time. Set PORT_MAX to 4 in board.js for one trade plus three extra.";
+}
 
 // THE PLAN: your dollar goal, the window that pays it, and the leverage that does it.
 // The target is 0.8 of the picked window's normal move, but never under the cost. The
@@ -281,11 +464,11 @@ function plan(state, goalPick, k = CH) {
   const cap = levCap(goal), rows = WINDOWS.map(w => goalRow(goal, w, k));
   const fit = rows.filter(r => r.ok).sort((a, b) => a.lev - b.lev || a.w - b.w)[0];
   if (fit) return { goal, w: fit.w, reach: fit.reach, lev: fit.lev, fit: true, rows, cap,
-    pct: goal * 100 / (STAKE * fit.lev) + COST.taker };
+    pct: goal * 100 / (STAKE * fit.lev) + PLAN };
   const best = rows.filter(r => r.reach !== null).sort((a, b) => b.net - a.net)[0];
   return { goal, w: best ? best.w : WINDOWS[0], reach: best ? best.reach : null,
     lev: cap, fit: false, rows, cap,
-    pct: best && best.pct !== null ? best.pct : COST.taker * AUTO_COST_HEADROOM,
+    pct: best && best.pct !== null ? best.pct : PLAN * AUTO_COST_HEADROOM,
     need: best && best.net > 0 ? Math.ceil(goal * 100 / (STAKE * best.net)) : null };
 }
 
@@ -302,7 +485,7 @@ function goalLine(state) {
   if (auto && !p.fit) {
     if (!(p.rows.some(r => r.net > 0)))
       return `Goal auto: no goal works now. No window gives more than the ` +
-        `${COST.taker.toFixed(2)}% cost, so any trade loses money.`;
+        `${PLAN.toFixed(2)}% maker cost, so any trade loses money.`;
     return `Goal auto: no goal works now. The best window (${p.w} min) moves ` +
       `${p.reach.toFixed(2)}%, so even $${p.goal.toFixed(2)} would need ` +
       `${p.need === null ? "more" : p.need + "X"}, above the ${p.cap}X stop-loss ` +
@@ -310,10 +493,10 @@ function goalLine(state) {
   }
   if (p.fit) return head + `: reachable now. The model picks a ${p.w}-minute window at ` +
     `${p.lev}X, so a ${p.pct.toFixed(2)}% move pays it: ` +
-    `${money(dollars(p.pct - COST.taker, p.lev))} net on a $${STAKE.toFixed(2)} stake.`;
+    `${money(dollars(p.pct - PLAN, p.lev))} net on a $${STAKE.toFixed(2)} stake.`;
   const best = p.rows.filter(r => r.reach !== null).sort((a, b) => b.net - a.net)[0];
   if (!(best.net > 0)) return head + `. No window gives more than the ` +
-    `${COST.taker.toFixed(2)}% cost now, so any trade loses money.`;
+    `${PLAN.toFixed(2)}% maker cost now, so any trade loses money.`;
   const would = Math.ceil(p.goal * 100 / (STAKE * best.net));
   // Say which goal does work now, so you can press that button instead.
   const can = GOALS.filter(g => g < p.goal && plan(state, g).fit).sort((a, b) => b - a)[0];
@@ -358,6 +541,8 @@ function closePos(state, px, why) {
   if (!pos) return "No position to close.";
   const pnlPct = (px / pos.px - 1) * 100 * (pos.side === "LONG" ? 1 : -1);
   const runUntil = pos.runUntil || pos.t + winMin(state) * M;
+  // The scalper ledger takes the net of this close, in dollars, capped at the stake.
+  ledgerAdd("scalper", Math.max(-STAKE, dollars(pnlPct - PLAN, pos.lev || 10)));
   state.trades.unshift({ side: pos.side, openPx: pos.px, openT: pos.t, lev: pos.lev || 10,
     closePx: px, closeT: Date.now(), pnlPct, lateSec: pos.lateSec,
     signal: pos.signal, why, runUntil,
@@ -442,6 +627,10 @@ const sides = c => `fee ${c.fee.toFixed(3)}%` +
 const nameOf = c => `${c.label} (${sides(c)})`;
 const roundTrip = c => 2 * (c.fee + c.slip);            // both sides, percent of the position
 const COST = Object.fromEntries(CASES.map(c => [c.key, roundTrip(c)]));   // 0.03, 0.13, 0.80
+// The plan uses the maker cost. You enter and exit with a limit order, so you pay the
+// maker fee and no slippage. A $5 stake at 0.13% cost cannot pay $0.50 on a quiet BTC
+// move; at 0.03% it can, because the leverage that pays it stays under the stop limit.
+const PLAN = COST.maker;
 // The help text under Your fills is built from the same cases, never typed by hand.
 function costHelp() {
   if (typeof document === "undefined") return;
@@ -466,6 +655,229 @@ const netAll = (x, lev) => "net " + CASES.map(c => {
 
 const better = (pos, movePct) => movePct === null ? "" :      // is your fill better than the call price?
   (pos.side === "LONG" ? -movePct : movePct) >= 0 ? "better" : "worse";
+
+// ---------- MARKET MAKER (paper) ----------
+// A maker does not guess the direction. It rests a buy order a little under the mid and
+// a sell order a little over it, and earns the gap when both fill. The catch: a fill
+// usually means the price is moving, so making only pays when the market is calm, the
+// book is even, and the gap is wider than the fee. This board reads the live book and
+// the last trades, then acts as if those quotes rested. It sends no order.
+const MM_POLL = 3000;          // read the book and the trades every 3 seconds
+const MM_D = 1.0;              // quote distance = MM_D x the 1-minute move
+const MM_MIN_D = 0.03;         // nearest quote: 2 x 0.03% is the least that beats the 0.03% cost
+const MM_ADVERSE = 0.5;        // assumption: after a fill the price runs half the distance against you
+const MM_HOLD = 5 * M;         // close at market when the exit quote is not filled in 5 minutes
+const MM_MAX_LEAN = 0.8;       // the book must not lean more than this to one side (9 to 1)
+const MM_STRONG = 70;          // a model call this strong means the price is running one way
+const MAKER = CASES[0], TAKER = CASES[1];
+const mmMoney = n => `${n >= 0 ? "+$" : "-$"}${Math.abs(n).toFixed(3)}`;
+const pxS = x => String(+Number(x).toFixed(6));
+let MM = mmFresh();
+
+function mmFresh() {
+  return { coin: null, on: false, book: null, plan: null, quotes: null, inv: null,
+    seen: [], trips: [], open: [] };
+}
+function mmLoad(coin) {
+  let raw = null;
+  try {
+    const t = typeof localStorage !== "undefined" && localStorage.getItem("mm:" + coin);
+    raw = t ? JSON.parse(t) : null;
+  } catch {}
+  const mk = raw && raw.coin === coin ? { ...raw } : mmFresh();
+  mk.coin = coin; mk.book = null; mk.plan = null; mk.seen = []; mk.open = [];
+  mk.trips = mk.trips || [];
+  // A reload cancels every resting paper quote, and with it any open inventory.
+  mk.on = false; mk.quotes = null; mk.inv = null;
+  return mk;
+}
+function mmSave() {
+  try { localStorage.setItem("mm:" + MM.coin, JSON.stringify(MM)); } catch {}
+}
+
+// The live order book: the five nearest prices on each side.
+async function book(coin) {
+  const res = await fetch(API, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ type: "l2Book", coin }) });
+  if (!res.ok) throw new Error("book HTTP " + res.status);
+  return res.json();
+}
+async function recentTrades(coin) {
+  const res = await fetch(API, { method: "POST", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ type: "recentTrades", coin }) });
+  if (!res.ok) throw new Error("trades HTTP " + res.status);
+  return res.json();
+}
+
+// Best prices and how evenly the money sits on the two sides.
+function mmBook(b) {
+  if (!b || !b.levels || !b.levels[0] || !b.levels[1]) return null;
+  const side = a => (a || []).map(l => ({ px: +l.px, sz: +l.sz }));
+  const bids = side(b.levels[0]), asks = side(b.levels[1]);
+  if (!bids.length || !asks.length) return null;
+  const bid = bids[0].px, ask = asks[0].px, mid = (bid + ask) / 2;
+  const val = a => a.slice(0, 5).reduce((s, l) => s + l.px * l.sz, 0);
+  const dB = val(bids), dA = val(asks);
+  return { bid, ask, mid, spread: (ask - bid) / mid * 100, dB, dA,
+    imb: (dB - dA) / (dB + dA || 1) };
+}
+// How much the price moves in one minute now, and how much it moved before.
+function mmVol(k) {
+  if (!k || k.length < 31) return null;
+  const r = [];
+  for (let i = k.length - 30; i < k.length; i++) r.push(Math.log(+k[i].c / +k[i - 1].c) * 100);
+  const sd = a => Math.sqrt(mean(a.map(x => x * x)));
+  return { now: sd(r.slice(-10)), before: sd(r.slice(0, 20)), v: sd(r) };
+}
+
+// Should you make a market now? Every rule must pass, and each one says why.
+function mmPlan(bs, vol, call) {
+  const rules = [];
+  const v = vol ? vol.v : 0.05;
+  const d = Math.max(MM_MIN_D, MM_D * v);           // percent from the mid, each side
+  const capture = 2 * d;                            // what both fills earn
+  const adverse = MM_ADVERSE * d;                   // the assumed run against you
+  const edge = capture - roundTrip(MAKER) - adverse;
+  if (bs) {
+    const tight = bs.spread <= Math.max(0.01, v);
+    rules.push({ ok: tight, text: `book spread ${bs.spread.toFixed(4)}%` +
+      (tight ? " is tight against the normal move" : " is wide against the normal move, so a fill would be a bad fill") });
+    const even = Math.abs(bs.imb) <= MM_MAX_LEAN;
+    const big = Math.max(bs.dB, bs.dA), small = Math.min(bs.dB, bs.dA) || 1;
+    rules.push({ ok: even, text: `the money in the book sits ${(big / small).toFixed(1)} to 1 on ` +
+      `the ${bs.dB >= bs.dA ? "bid" : "ask"} side` +
+      (even ? "" : ", too one-sided: buyers or sellers are in a hurry") });
+  } else rules.push({ ok: false, text: "no order book yet" });
+  const calm = !vol || vol.now <= 1.5 * vol.before;
+  rules.push({ ok: calm, text: vol ? `1-minute move ${vol.now.toFixed(3)}% now against ` +
+    `${vol.before.toFixed(3)}% before` + (calm ? "" : ", the market is speeding up") : "no candles yet (press Start)" });
+  const strong = !!(call && call.call && call.score >= MM_STRONG);
+  rules.push({ ok: !strong, text: !call ? "the model has no read yet (press Start)"
+    : strong ? `the model sees a strong ${callWord(call.call)} run (${call.score}%), so one side of your book would be picked off`
+      : call.call ? `the model leans ${callWord(call.call)} (${call.score}%), not strong enough to matter`
+        : `the model has no call (score ${call.score}%), so the price is not running one way` });
+  rules.push({ ok: edge > 0, text: `quote ${d.toFixed(3)}% from the mid on each side: ` +
+    `${capture.toFixed(3)}% capture, ${roundTrip(MAKER).toFixed(2)}% maker cost and an ` +
+    `assumed ${adverse.toFixed(3)}% run against you, so ${edge.toFixed(3)}% per round trip` });
+  return { d, capture, adverse, edge, rules, good: rules.every(r => r.ok),
+    bid: bs ? bs.mid * (1 - d / 100) : null, ask: bs ? bs.mid * (1 + d / 100) : null };
+}
+
+// Act as if the quotes rested: a trade that prints through your price fills you.
+// While you hold inventory the exit quote rests 2d away; if it does not fill in
+// MM_HOLD, or the price runs 3d against you, you close at the market and pay the taker cost.
+function mmStep(mk, bs, trs, p, now) {
+  const out = [];
+  if (!bs) return out;
+  const d = p.d, fee = MAKER.fee;
+  if (!p.good && !mk.inv) {
+    if (mk.quotes) { mk.quotes = null; out.push("Quotes pulled: the market is not calm enough to make it."); }
+    return out;
+  }
+  const sells = trs.filter(t => t.side === "A"), buys = trs.filter(t => t.side === "B");
+  if (!mk.inv) {
+    // A maker keeps its quote. Move it only after a fill, when the price has run 3d away,
+    // or when it is older than 5 minutes.
+    const far = mk.quotes && Math.abs(mk.quotes.bid / bs.mid - 1) * 100 > 3 * d;
+    if (!mk.quotes || far || now - mk.quotes.t > MM_HOLD)
+      mk.quotes = { bid: bs.mid * (1 - d / 100), ask: bs.mid * (1 + d / 100), t: now };
+    const q = mk.quotes;
+    const hit = sells.find(t => t.px <= q.bid) || buys.find(t => t.px >= q.ask);
+    if (hit) {
+      const long = hit.px < q.bid, px = long ? q.bid : q.ask;
+      mk.inv = { side: long ? "LONG" : "SHORT", px, t: now };
+      const away = 2 * d / 100 * px;
+      mk.quotes = { bid: long ? null : px - away, ask: long ? px + away : null, t: now };
+      out.push(`Filled ${mk.inv.side} at ${pxS(px)} (maker fee ${fee}%). ` +
+        `The exit quote rests at ${pxS(long ? px + away : px - away)}.`);
+    }
+  } else {
+    const inv = mk.inv, q = mk.quotes;
+    const exit = inv.side === "LONG" ? buys.find(t => t.px >= q.ask) : sells.find(t => t.px <= q.bid);
+    const move = (inv.side === "LONG" ? bs.mid / inv.px - 1 : 1 - bs.mid / inv.px) * 100;
+    const late = now - inv.t > MM_HOLD, away = move < -3 * d;
+    if (exit || late || away) {
+      const px = exit ? (inv.side === "LONG" ? q.ask : q.bid)
+        : (inv.side === "LONG" ? bs.bid : bs.ask);
+      const gross = (inv.side === "LONG" ? px / inv.px - 1 : 1 - px / inv.px) * 100;
+      const cost = exit ? roundTrip(MAKER) : fee + TAKER.fee + TAKER.slip;
+      const net = gross - cost;
+      const how = exit ? "exit quote filled" : late ? "closed at market after 5 minutes"
+        : "closed at market: the price ran away";
+      mk.trips.unshift({ t: now, side: inv.side, pxIn: inv.px, pxOut: px, gross, cost, net,
+        dollars: STAKE * net / 100, how, sec: Math.round((now - inv.t) / 1000) });
+      mk.trips.length = Math.min(mk.trips.length, 50);
+      ledgerAdd("maker", STAKE * net / 100);
+      mk.inv = null;
+      mk.quotes = { bid: bs.mid * (1 - d / 100), ask: bs.mid * (1 + d / 100), t: now };
+      out.push(`${how}: ${inv.side} ${pxS(inv.px)} to ${pxS(px)}, ${sgn(net)} after cost ` +
+        `(${mmMoney(STAKE * net / 100)}).`);
+    }
+  }
+  return out;
+}
+
+// Read the book, decide, and (when the maker is on) step the paper quotes.
+async function mmTick() {
+  if (!MM.on) return;
+  const me = run, coin = MM.coin || COIN;
+  try {
+    const [b, t] = await Promise.all([book(coin), recentTrades(coin)]);
+    if (me !== run || !MM.on) return;
+    const bs = mmBook(b), vol = mmVol(CH);
+    const call = S ? callOf(S, CH) : null;
+    const p = mmPlan(bs, vol, call);
+    const news = (t || []).filter(x => !MM.seen.includes(x.tid))
+      .map(x => ({ ...x, px: +x.px })).sort((x, y) => x.time - y.time);
+    MM.seen = (t || []).map(x => x.tid).slice(0, 400);
+    MM.book = bs; MM.plan = p;
+    MM.open = mmStep(MM, bs, news, p, Date.now());
+    mmSave(); mmShow();
+  } catch (e) {
+    const el = typeof document !== "undefined" && document.getElementById("mmstate");
+    if (el && me === run) el.textContent = "(read failed: " + e.message + ")";
+  }
+  if (MM.on) setTimeout(mmTick, MM_POLL);
+}
+
+function mmShow() {
+  if (typeof document === "undefined") return;
+  const $ = id => document.getElementById(id);
+  if (!$("mmstate")) return;
+  const b = MM.book, p = MM.plan, vol = mmVol(CH), call = S ? callOf(S, CH) : null;
+  const nm = typicalRun(CH, 5);
+  $("mmstate").textContent = MM.on ? "(on, reads every 3 s)" : "(off)";
+  $("mmon").textContent = MM.on ? "Maker off" : "Maker on";
+  const row = (k, v) => `<tr><td>${k}</td><td>${v}</td></tr>`;
+  $("mmreadtb").innerHTML = !b ? row("Book", "no book yet: press Start, then Maker on")
+    : [row("Best bid / ask", `${pxS(b.bid)} / ${pxS(b.ask)}`),
+      row("Book spread", `${b.spread.toFixed(4)}%`),
+      row("Book lean", `${(Math.max(b.dB, b.dA) / (Math.min(b.dB, b.dA) || 1)).toFixed(1)} to 1 on the ${b.dB >= b.dA ? "bid" : "ask"} side`),
+      row("1-minute move", vol ? `${vol.now.toFixed(3)}% now, ${vol.before.toFixed(3)}% before` : "waiting for candles"),
+      row("Normal 5-minute move", nm === null ? "waiting for candles" : `${nm.toFixed(3)}%`),
+      row("Model call", call ? `${callWord(call.call)} (${call.score}%)` : "no call yet"),
+      row("Quote distance", p ? `${p.d.toFixed(3)}% each side` : "-"),
+      row("Edge per round trip", p ? `${p.edge.toFixed(3)}% = ${mmMoney(STAKE * p.edge / 100)} on $${STAKE.toFixed(2)}` : "-")].join("");
+  $("mmrules").innerHTML = !p ? "" : p.rules.map(r =>
+    `<div class="${r.ok ? "yes" : "no"}">${r.ok ? "✔" : "✘"} ${r.text}</div>`).join("");
+  $("mmnow").textContent = !p ? "Press Start, then Maker on, to read the market." : p.good
+    ? `Make markets now: bid ${pxS(p.bid)} and ask ${pxS(p.ask)}.`
+    : "Do not make markets now. " + ((p.rules.find(r => !r.ok) || {}).text || "");
+  const q = MM.quotes;
+  $("mmquotes").innerHTML = !q ? `<tr><td colspan="3">No quote rests.</td></tr>`
+    : `<tr><td>${q.bid ? pxS(q.bid) : "-"}</td><td>${q.ask ? pxS(q.ask) : "-"}</td>` +
+      `<td>${MM.inv ? `${MM.inv.side} from ${pxS(MM.inv.px)}` : "flat"}</td></tr>`;
+  $("mmtrips").innerHTML = MM.trips.length ? MM.trips.slice(0, 12).map(t =>
+    `<tr><td>${new Date(t.t).toLocaleTimeString()}</td><td>${t.side}</td>` +
+    `<td>${pxS(t.pxIn)}</td><td>${pxS(t.pxOut)}</td>` +
+    `<td>${sgn(t.net)} (${mmMoney(t.dollars)})</td>` +
+    `<td>${t.how} (${t.sec}s)</td></tr>`).join("")
+    : `<tr><td colspan="6">No round trip yet.</td></tr>`;
+  const net = MM.trips.reduce((s, t) => s + t.dollars, 0);
+  $("mmstat").textContent = `${MM.trips.length} round trips, net ${mmMoney(net)} on a ` +
+    `$${STAKE.toFixed(2)} stake each. Paper only: the board sends no order.`;
+  if ($("mmmsg")) $("mmmsg").textContent = MM.open.join(" ");
+}
 
 function draw() {
   const cv = typeof document !== "undefined" && document.getElementById("chart");
@@ -608,7 +1020,7 @@ function show(coin) {
 if (typeof document !== "undefined") {
   const $ = id => document.getElementById(id);
   const coin = () => { const s = $("coin").value.trim(); return s.includes(":") ? s : s.toUpperCase(); };
-  const stop = () => { run++; clearTimeout(timer); clearInterval(scanTimer); };
+  const stop = () => { run++; clearTimeout(timer); clearInterval(scanTimer); clearInterval(portTimer); };
   $("stop").onclick = () => { stop(); $("now").textContent = "Stopped."; };
   $("reset").onclick = () => { stop(); localStorage.removeItem("ml:" + coin()); $("now").textContent = "Forgotten."; $("stats").textContent = ""; $("log").innerHTML = ""; $("fills").innerHTML = ""; $("pos").textContent = ""; $("msg").textContent = ""; };
   const click = side => () => {
@@ -617,6 +1029,21 @@ if (typeof document !== "undefined") {
   };
   $("buy").onclick = click("BUY");
   $("sell").onclick = click("SELL");
+  // The wallet: one account, three ledgers. The board reads the account value only.
+  const waddr = $("waddr"), wnet = $("wnet");
+  waddr.value = WALLET.addr; wnet.value = WALLET.net;
+  const walletSet = () => {
+    const v = waddr.value.trim();
+    WALLET.addr = /^0x[0-9a-f]{40}$/i.test(v) ? v : "";
+    WALLET.net = wnet.value === "testnet" ? "testnet" : "mainnet";
+    walletSave(); walletVal = null; walletErr = ""; walletRead();
+    if (!WALLET.addr) $("wstat").textContent = v
+      ? "(that is not an account address: 0x and 40 hex digits)" : "(no address yet)";
+  };
+  waddr.onchange = walletSet; wnet.onchange = walletSet;
+  waddr.onkeydown = e => { if (e.key === "Enter") waddr.blur(); };   // Enter reads the account
+  walletShow(); walletRead();
+  setInterval(walletRead, 60000);        // the account value moves with the trades
   // The one place that saves the state and redraws the page.
   const save_ = msg => {
     if (!S) return $("now").textContent = "Press Start first.";
@@ -677,6 +1104,13 @@ if (typeof document !== "undefined") {
         : `not reachable now: the stop-loss limit is ${tp.cap}X. The board waits for a ` +
           "bigger move or a smaller goal."));
   }; });
+  // The maker: reads the live book and the last trades, and steps the paper quotes.
+  $("mmon").onclick = () => {
+    if (!S) return $("now").textContent = "Press Start first.";
+    if (MM.on) { MM.on = false; MM.quotes = null; mmSave(); mmShow(); return; }
+    if (MM.coin !== COIN) MM = mmLoad(COIN);
+    MM.on = true; MM.open = []; mmSave(); mmShow(); mmTick();
+  };
   // Market picker: every coin, and every stock or commodity perp
   const fillPicker = async () => {
     try {
@@ -690,9 +1124,10 @@ if (typeof document !== "undefined") {
       add("Coins", byVolume(m.main, 80));
       add("Stocks and commodities", byVolume(m.xyz, 80));
       sel.onchange = () => { if (sel.value) { $("coin").value = sel.value; $("start").click(); } };
-    } catch (e) { $("scoutstate").textContent = "(market list failed: " + e.message + ")"; }
+    } catch (e) { $("goalscoute").textContent = "(market list failed: " + e.message + ")"; }
   };
   costHelp();
+  portShow();          // saved trades show before Start
   fillPicker();
 
   // The scout: watches many markets in the background and lists the loudest signals
@@ -705,7 +1140,7 @@ if (typeof document !== "undefined") {
   const scan = async () => {
     if (scanning) return;
     scanning = true;
-    $("scoutstate").textContent = "(scanning…)";
+    $("goalscoute").textContent = "(scanning…)";
     try {
       const m = await markets();
       const list = byVolume(m.main, SCAN_MAIN).concat(byVolume(m.xyz, SCAN_XYZ));
@@ -722,19 +1157,17 @@ if (typeof document !== "undefined") {
           if (x.row) rows.push(x.row);
           // A market goes in only if it pays the goal AND the model has a call for it.
           const fit = marketGoal(x.name, x.k, want), sig = callOf(S, x.k);
-          if (fit && sig && sig.call) pays.push({ ...fit, ...sig });
+          if (fit && sig && sig.call)
+            pays.push({ ...fit, ...sig, px: +x.k[x.k.length - 1].c });
         });
       }
       rows.sort((a, b) => b.worth - a.worth);
       pays.sort((a, b) => b.goal - a.goal || b.score - a.score || a.lev - b.lev);
-      $("scoutstate").textContent = `(${rows.length} markets, ${new Date().toLocaleTimeString()})`;
-      $("scout").innerHTML = rows.slice(0, 25).map(r =>
-        `<tr><td><a href="#" data-coin="${r.name}" style="color:#7d9bff">${r.name}</a></td>` +
-        `<td>${r.call === "BULL" ? "🟢 bull" : r.call === "BEAR" ? "🔴 bear" : "quiet"}</td>` +
-        `<td>${r.r5 >= 0 ? "+" : ""}${r.r5.toFixed(2)}%</td><td>${r.move.toFixed(2)}%</td>` +
-        `<td>${r.worth.toFixed(3)}%</td></tr>`).join("") ||
-        `<tr><td colspan="5">No markets scanned yet.</td></tr>`;
-      linkCoins($("scout"));
+      // The portfolio takes the best market from the scout while a slot is free, then
+      // checks its open trades with fresh prices.
+      if (PORT.open.length < PORT_MAX)
+        for (const h of pays) if (portOpen(h)) break;
+      await portTick();
       // The goal scout: the markets that pay the goal now, for the same 45 minutes.
       const gs = $("goalscout");
       if (gs) gs.innerHTML = pays.slice(0, 20).map(h =>
@@ -748,13 +1181,14 @@ if (typeof document !== "undefined") {
       if (ge) ge.textContent = `(${pays.length} of ${rows.length} markets, ` +
         `${new Date().toLocaleTimeString()})`;
     } catch (e) {
-      $("scoutstate").textContent = "(scan failed: " + e.message + ")";
+      $("goalscoute").textContent = "(scan failed: " + e.message + ")";
     } finally { scanning = false; }
   };
 
   $("start").onclick = async () => {
     stop(); const me = run, name = coin();
     COIN = name;
+    MM.on = false; MM = mmLoad(name);     // a new market starts with no resting quotes
     $("now").textContent = "Learning...";
     let saved = null;
     try { saved = JSON.parse(localStorage.getItem("ml:" + name)); } catch {}
@@ -778,9 +1212,13 @@ if (typeof document !== "undefined") {
       if (me === run) timer = setTimeout(tick, 20000);
     };
     tick();
+    mmShow();
     clearInterval(scanTimer);
     scan();                                     // scout now, then every minute
     scanTimer = setInterval(scan, 60000);
+    clearInterval(portTimer);
+    portTimer = setInterval(portTick, 20000);   // check open trades twice a minute
+    portShow();
   };
 }
 if (typeof module !== "undefined") module.exports = { fresh, pretrain, update, trade, auto,
@@ -788,4 +1226,9 @@ if (typeof module !== "undefined") module.exports = { fresh, pretrain, update, t
   typicalRun, CASES, roundTrip, nameOf, costHelp, sides,
   suggestSl, SL_RATIO, AUTO_MARGIN, AUTO_COST_HEADROOM, WINDOWS, winMin, normalMove, windowPick,
   p3, stopLoss, goalLine, plan, planGoal, goalRow, goalFit, marketGoal, callOf, callWord,
-  goalOf, GOALS, GOAL_AUTO, levCap };
+  goalOf, GOALS, GOAL_AUTO, levCap, LEV_MAX, PLAN,
+  mmFresh, mmLoad, mmBook, mmVol, mmPlan, mmStep, mmMoney,
+  MM_POLL, MM_D, MM_MIN_D, MM_ADVERSE, MM_HOLD, MM_MAX_LEAN, MM_STRONG, MAKER, TAKER,
+  PORT_MAX, portFresh, portLoad, portOpen, portClose, portShow, portAll: () => PORT,
+  LED_START, LEDGERS, ledgerAdd, ledgerBal, ledgerLoad, ledgersFresh, walletLoad, walletShow,
+  WALLET_NETS, walletAll: () => WALLET, ledgerAll: () => LEDGER };
