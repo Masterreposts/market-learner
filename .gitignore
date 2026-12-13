@@ -1,2 +1,4 @@
 __pycache__/
 .freebuff/
+.venv/
+.env.local

@@ -1,6 +1,6 @@
 # Market Learner
 
-A browser extension that learns from recent Hyperliquid prices, predicts short-term direction and checks its own calls. It places **no trades** and needs **no wallet or private key**.
+A browser extension that learns from recent Hyperliquid prices, predicts short-term direction and checks its own calls. It places **no trades** by itself, and the page holds **no wallet and no key**. Real orders stay off until you switch them on, and then a small local signer on your own computer holds the key.
 
 ## Install (Chrome, Edge or Brave on a computer)
 
@@ -246,17 +246,18 @@ These buttons send **no order**. They record what you say you got.
 To trade for real, place the order on Hyperliquid yourself and press the same button
 to record your fill. Read the section below before you connect a wallet.
 
-## A real wallet (not added)
+## A real wallet
 
-This board is record-only, by choice. It holds no wallet and no key.
+There are two ways to trade. The page itself always holds no key.
+
+**Record your own fills** (the default):
 
 1. Place the order yourself on the Hyperliquid site or app.
 2. Press **Buy** or **Sell** here to record the fill at the live price.
 3. Watch the result in the position line and in **Your fills**.
 
-If you later want the board to send orders, you would need a Hyperliquid API wallet key
-that can trade but cannot withdraw, stored only in this browser. Ask before you add it:
-a key in an extension can still lose money.
+**Let the board send the order** by switching on the local signer below. It needs a
+Hyperliquid **API wallet** key: it can trade but it cannot withdraw.
 
 ### One wallet, three ledgers
 
@@ -272,6 +273,79 @@ scalper, portfolio and market maker.
   see which section earns and which one loses.
 - The ledgers are bookkeeping. They do not split the money on the exchange, and they do
   not change the real balance.
+
+### Real orders: the local signer
+
+The page holds no key, because a key in a web page can be read by anything on that page.
+So the key lives in `.env.local` next to `signer.py`, and the signer listens on
+`127.0.0.1` only. The board posts an order to it; the signer signs it and sends it to
+Hyperliquid.
+
+1. On Hyperliquid, open **More** and then **API**. Make an **API wallet** and copy its
+   private key. It can trade for your account, and it cannot withdraw.
+2. Copy `.env.example` to `.env.local` and fill in: `HL_ACCOUNT_ADDRESS` (your account),
+   `HL_API_KEY` (the API wallet key), `HL_NETWORK=mainnet`, and a long `SIGNER_TOKEN`.
+   Add `LIVE_MAX_NOTIONAL=25` (or less) and keep `ALLOW_ORIGINS` as you need it.
+   Never put these values in the page, in a commit or in a chat.
+3. Install the signer once with
+   `python3 -m venv .venv && .venv/bin/pip install hyperliquid-python-sdk`, then run it:
+   `.venv/bin/python signer.py`. It prints the port and the address it
+   signs with. Stop it with Ctrl+C; orders cannot be sent while it is stopped.
+4. In the board under **Real orders**, type the same `SIGNER_TOKEN`, press **Check the
+   signer** and read the line beside the heading: it must show `mainnet`, the signer
+   address and the caps.
+5. Tick **Send real portfolio orders**. From now on each new portfolio trade sends a real
+   market order, and when that trade closes the board closes the real position too.
+
+**Close all real trades** sends a market close for every open position. Use it at once
+if something looks wrong.
+
+What the signer will not do:
+
+| Cap | Value | Why |
+|---|---|---|
+| Order size | `LIVE_MAX_NOTIONAL`, $25 by default | one bug cannot spend the account |
+| Leverage | the market's own cap, for example 40X on BTC | the model asks for 136X and more, and Hyperliquid refuses it |
+| Smallest order | $10.50 | Hyperliquid refuses an order under $10 |
+| Token | `SIGNER_TOKEN` on every call | another page cannot order for you |
+| Bind | `127.0.0.1` only | no other computer can reach it |
+
+Read this before you use it. The real trade gets its own numbers from the real fill:
+
+- The signer may fill another size and another leverage, because it holds the leverage at
+  the market's cap and the order at `LIVE_MAX_NOTIONAL`. When the fill comes back, the board
+  **replaces** the paper plan with a plan for the real trade: the same dollar goal, worked
+  out from the real dollars of exposure, with its own target and its own stop. It is one
+  trade, not two, and the open table marks it **real**.
+- The real entry and the real close are **market** orders, so both pay the taker cost of
+  0.13% round trip. The real target adds that cost to the goal.
+- The real stop keeps the ratio of the paper trade (1.5 times the target by default, or
+  your own stop), but one stop never costs more than the real margin (your size over your
+  leverage) or the $5.00 stake, whichever is smaller. The line under the box says what the
+  real stop risks.
+- The goal stays the goal. A bigger move is needed when the real size is small, so the
+  trade can close when its window ends before it reaches the target.
+- A fast market can pass the stop, so a real loss can be bigger than the stop says. Start
+  with a small `LIVE_MAX_NOTIONAL`.
+
+## Put the board online (fly.io)
+
+The board is two static files, so it runs on any web host. `Dockerfile` and `fly.toml`
+are in the repo for fly.io:
+
+```
+flyctl auth login
+flyctl deploy
+```
+
+The hosted page is the same board. The **signer stays on your computer**: the page calls
+`http://127.0.0.1:8787`, so the key never leaves your machine and the host cannot read it.
+
+Add the hosted address to `ALLOW_ORIGINS` in `.env.local` and restart the signer, for
+example `ALLOW_ORIGINS=https://market-learner-board.fly.dev,http://127.0.0.1:8787`.
+Some browsers block a secure page from calling `127.0.0.1`. If the **Check the signer**
+button fails on the hosted page, open `http://127.0.0.1:8787/board.html` instead: the
+signer serves the same board on its own address, so page and orders share one origin.
 
 ## How it works
 

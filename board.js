@@ -358,6 +358,121 @@ function walletShow() {
             : `${walletVal > sum ? "under" : "over"} it by $${Math.abs(walletVal - sum).toFixed(2)}.`);
 }
 
+// ---------- REAL ORDERS (mainnet, off by default) ----------
+// The page holds no key. A small local signer (signer.py) holds the API wallet key on
+// 127.0.0.1 and signs the order. When Live is on, a new portfolio trade sends a real
+// market order, and its close sends a real close. The signer clamps the leverage to the
+// market's own cap and the order to LIVE_MAX_NOTIONAL, so a paper goal is not a real goal.
+const LIVE_KEY = "ml:live", LIVE_URL = "http://127.0.0.1:8787";
+const liveFresh = () => ({ on: false, tok: "", url: LIVE_URL });
+function liveLoad() {
+  const o = jsonIn(LIVE_KEY, liveFresh);
+  return { on: !!o.on, tok: String(o.tok || ""),
+    url: /^http:\/\/127\.0\.0\.1:\d+$/.test(o.url || "") ? o.url : LIVE_URL };
+}
+let LIVE = liveLoad(), LIVE_H = null, LIVE_ERR = "";
+const liveSave = () => { try { localStorage.setItem(LIVE_KEY, JSON.stringify(LIVE)); } catch {} };
+function liveMsg(text) {
+  if (typeof document === "undefined") return;
+  const m = document.getElementById("livemsg");
+  if (m) m.textContent = text;
+}
+// One call to the signer. It answers even when it refuses the order, with ok: false.
+async function liveApi(path, body, ms = 15000) {
+  const ctl = new AbortController(), t = setTimeout(() => ctl.abort(), ms);
+  try {
+    const res = await fetch(LIVE.url + path, { method: body ? "POST" : "GET",
+      headers: Object.assign({ "x-signer-token": LIVE.tok },
+        body ? { "Content-Type": "application/json" } : {}),
+      body: body ? JSON.stringify(body) : undefined, signal: ctl.signal });
+    const d = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(d.error || "HTTP " + res.status);
+    return d;
+  } finally { clearTimeout(t); }
+}
+// Ask the signer who it is. Shown beside the heading, so you see the network and the caps.
+async function liveCheck() {
+  if (!LIVE.tok) { LIVE_ERR = "no token"; LIVE_H = null; liveShow(); return null; }
+  try {
+    LIVE_H = await liveApi("/health");
+    LIVE_ERR = "";
+  } catch (e) { LIVE_H = null; LIVE_ERR = e.message || "no signer"; }
+  liveShow();
+  return LIVE_H;
+}
+function liveShow() {
+  if (typeof document === "undefined") return;
+  const on = document.getElementById("liveon"), tok = document.getElementById("livetok");
+  if (on && on.checked !== LIVE.on) on.checked = LIVE.on;
+  if (tok && document.activeElement !== tok) tok.value = LIVE.tok;
+  const st = document.getElementById("livestat");
+  if (!st) return;
+  if (!LIVE.on) { st.textContent = "(off, paper only)"; return; }
+  if (LIVE_ERR) { st.textContent = `(on, but the signer says: ${LIVE_ERR})`; return; }
+  if (!LIVE_H) { st.textContent = "(on, asking the signer...)"; return; }
+  st.textContent = `(on: ${LIVE_H.network}, signer ${String(LIVE_H.signer).slice(0, 8)}…, ` +
+    `max $${(+LIVE_H.maxNotional).toFixed(0)} per order, ${LIVE_H.open.length} real ` +
+    `position${LIVE_H.open.length === 1 ? "" : "s"})`;
+}
+// A real market order for a trade that just opened. The signer may fill another size and
+// another leverage (it holds both under its caps), so the trade takes its own target and
+// stop from the real fill. Same dollar goal, one trade: the paper plan is replaced.
+async function liveOpen(t) {
+  if (!LIVE.on || !t) return;
+  t.realOn = true;
+  liveMsg(`Sending a real ${t.coin} ${t.side}...`);
+  try {
+    const d = await liveApi("/order", { coin: t.coin, side: t.side, notional: STAKE * t.lev, lev: t.lev });
+    if (!d.ok) throw new Error(d.now || d.error || "the signer refused it");
+    const px = +(d.avgPx || d.px || d.mid), N = +(d.notional || 0), lev = +(d.lev || 1);
+    if (!(px > 0) || !(N > 0)) throw new Error("the signer gave no fill price or size");
+    // The goal in dollars over the real exposure, plus the real round trip: the entry and
+    // the close are market orders, so both pay the taker cost.
+    const pct = t.goal * 100 / N + COST.taker;
+    // The stop keeps the ratio of the paper trade (1.5 by default, or your own), but one
+    // stop never costs more than the real margin or the $5.00 stake, whichever is smaller.
+    const ratio = t.pct > 0 ? t.stopPct / t.pct : SL_RATIO;
+    const stopPct = Math.min(ratio * pct, 100 / lev, STAKE * 100 / N);
+    const up = t.side === "LONG";
+    t.real = { sz: d.sz, notional: N, lev, px, at: Date.now() };
+    t.entry = px; t.pct = pct; t.stopPct = stopPct;
+    t.target = px * (up ? 1 + pct / 100 : 1 - pct / 100);
+    t.stop = px * (up ? 1 - stopPct / 100 : 1 + stopPct / 100);
+    t.realOn = false; portSave(); portShow();
+    liveMsg(`Real ${t.coin} ${t.side}: ${d.now} ($${N.toFixed(2)} at ${lev}X` +
+      (d.capped ? ", held by the caps" : "") + `). Goal $${t.goal.toFixed(2)} needs ` +
+      `${pct.toFixed(2)}%; stop ${p3(stopPct)}% risks -$${(N * stopPct / 100).toFixed(2)}.`);
+  } catch (e) {
+    t.realOn = false; t.realErr = e.message; portSave();
+    liveMsg(`Real order failed on ${t.coin}: ${e.message}`);
+  }
+  liveShow();
+}
+// Close the real position of a paper trade that just closed.
+async function liveClose(t) {
+  if (!LIVE.on || !t || !t.real) return;
+  liveMsg(`Closing the real ${t.coin}...`);
+  try {
+    const d = await liveApi("/close", { coin: t.coin });
+    if (!d.ok) throw new Error((d.closed && d.closed[0] && d.closed[0].now) || d.error || "refused");
+    t.realClosed = true; portSave();
+    liveMsg(`Real ${t.coin} closed: ${d.closed[0] ? d.closed[0].now : "done"}.`);
+  } catch (e) {
+    t.realErr = e.message; portSave();
+    liveMsg(`Real close failed on ${t.coin}: ${e.message}. Close it on Hyperliquid.`);
+  }
+  liveShow();
+}
+async function liveCloseAll() {
+  liveMsg("Closing every real position...");
+  try {
+    const d = await liveApi("/close-all", {});
+    const list = (d.closed || []).map(c => `${c.coin}: ${c.now}`).join("; ");
+    liveMsg(list || d.error || "no open position");
+  } catch (e) { liveMsg(`Close all failed: ${e.message}`); }
+  liveCheck();
+}
+
 // ---------- PORTFOLIO (paper) ----------
 // The goal scout finds markets that pay the goal now. The portfolio opens a paper trade
 // on the best of them by itself, and closes it at the goal (take profit) or at the stop.
@@ -394,18 +509,27 @@ function portOpen(h, now = Date.now()) {
     stop: h.px * (up ? 1 - stopPct / 100 : 1 + stopPct / 100),
     why: `${callWord(h.call)} call at ${h.score}%` });
   portSave();
+  const t = PORT.open[PORT.open.length - 1];
+  if (LIVE.on) liveOpen(t);          // a real market order, when Live is on
   return true;
 }
 // Close one paper trade at a price. Net is the move minus the maker round-trip cost,
 // in dollars at the leverage the trade opened with. A loss never goes past the stake.
 function portClose(t, px, why, now = Date.now()) {
   const move = (px / t.entry - 1) * 100 * (t.side === "LONG" ? 1 : -1);
-  const net = Math.max(-STAKE, dollars(move - PLAN, t.lev));
+  // A real trade is worth its real size, and its close is a market order, so it pays the
+  // taker cost. A paper trade is worth the stake at its own leverage, at the maker cost.
+  const N = t.real ? t.real.notional : STAKE * (t.lev || 10);
+  const cost = t.real ? COST.taker : PLAN;
+  const floor = t.real ? -N / (t.real.lev || 1) : -STAKE;   // a loss stops at the margin
+  const net = Math.max(floor, (move - cost) / 100 * N);
   ledgerAdd("portfolio", net);
   PORT.open = PORT.open.filter(x => x !== t);
-  PORT.done.unshift({ coin: t.coin, side: t.side, entry: t.entry, exit: px, why, closeT: now, net, move });
+  PORT.done.unshift({ coin: t.coin, side: t.side, entry: t.entry, exit: px, why, closeT: now, net, move,
+    real: t.real ? t.real.notional : null });
   PORT.done.length = Math.min(PORT.done.length, PORT_DONE_MAX);
   portSave();
+  if (t.real) liveClose(t);          // close the real position too, when it has one
   return `Closed ${t.coin} ${t.side} at ${px}: ${money(net)}`;
 }
 // Check the open trades against fresh 1-minute candles. Stop before target: one candle
@@ -434,14 +558,15 @@ function portShow() {
   const st = document.getElementById("portstate"), sl = document.getElementById("portslots");
   if (!open || !done) return;
   open.innerHTML = PORT.open.map(t =>
-    `<tr><td>${t.coin}</td><td>${t.side}</td>` +
+    `<tr><td>${t.coin}${t.real ? " <span class=\"hint\">real</span>" : ""}</td><td>${t.side}</td>` +
     `<td>${new Date(t.openT).toLocaleTimeString()}</td>` +
     `<td>${pxS(t.entry)}</td><td>${t.now ? pxS(t.now) : "…"}</td>` +
     `<td>$${t.goal.toFixed(2)}</td><td>${pxS(t.target)}</td><td>${pxS(t.stop)}</td>` +
     `<td>${t.moved === undefined || Math.abs(t.moved) < 0.005 ? "0.00%" : sgn(t.moved)}</td></tr>`).join("") ||
     `<tr><td colspan="9">No open trade. It opens one when a market from the goal scout pays.</td></tr>`;
   done.innerHTML = PORT.done.map(d =>
-    `<tr><td>${new Date(d.closeT).toLocaleTimeString()}</td><td>${d.coin}</td><td>${d.side}</td>` +
+    `<tr><td>${new Date(d.closeT).toLocaleTimeString()}</td>` +
+    `<td>${d.coin}${d.real ? " <span class=\"hint\">real</span>" : ""}</td><td>${d.side}</td>` +
     `<td>${pxS(d.entry)}</td><td>${pxS(d.exit)}</td><td>${d.why}</td>` +
     `<td class="${d.net >= 0 ? "yes" : "no"}">${money(d.net)}</td></tr>`).join("") ||
     `<tr><td colspan="7">No closed trade yet.</td></tr>`;
@@ -1044,6 +1169,21 @@ if (typeof document !== "undefined") {
   waddr.onkeydown = e => { if (e.key === "Enter") waddr.blur(); };   // Enter reads the account
   walletShow(); walletRead();
   setInterval(walletRead, 60000);        // the account value moves with the trades
+  // Real orders: the switch, the token and the signer check. Off until you turn it on.
+  const liveOn = $("liveon"), liveTok = $("livetok");
+  if (liveOn) liveOn.onchange = () => {
+    LIVE.on = liveOn.checked; liveSave(); liveShow();
+    if (LIVE.on) liveCheck();
+  };
+  if (liveTok) {
+    liveTok.onchange = () => { LIVE.tok = liveTok.value.trim(); liveSave(); liveCheck(); };
+    liveTok.onkeydown = e => { if (e.key === "Enter") liveTok.blur(); };
+    liveTok.value = LIVE.tok;
+  }
+  if ($("livecheck")) $("livecheck").onclick = liveCheck;
+  if ($("livecloseall")) $("livecloseall").onclick = liveCloseAll;
+  liveShow();
+  if (LIVE.on) liveCheck();
   // The one place that saves the state and redraws the page.
   const save_ = msg => {
     if (!S) return $("now").textContent = "Press Start first.";
@@ -1230,5 +1370,7 @@ if (typeof module !== "undefined") module.exports = { fresh, pretrain, update, t
   mmFresh, mmLoad, mmBook, mmVol, mmPlan, mmStep, mmMoney,
   MM_POLL, MM_D, MM_MIN_D, MM_ADVERSE, MM_HOLD, MM_MAX_LEAN, MM_STRONG, MAKER, TAKER,
   PORT_MAX, portFresh, portLoad, portOpen, portClose, portShow, portAll: () => PORT,
+  LIVE_KEY, LIVE_URL, liveFresh, liveLoad, liveSave, liveApi, liveCheck, liveShow,
+  liveOpen, liveClose, liveCloseAll, liveAll: () => LIVE,
   LED_START, LEDGERS, ledgerAdd, ledgerBal, ledgerLoad, ledgersFresh, walletLoad, walletShow,
   WALLET_NETS, walletAll: () => WALLET, ledgerAll: () => LEDGER };

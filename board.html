@@ -18,11 +18,16 @@ h3{font-size:15px;margin:18px 0 4px;color:#9aa5bd}
 .yes{color:#59d18d}.no{color:#e6b450}#mmstat{font-size:13px;color:#9aa5bd}#mmmsg{font-size:13px;color:#cbd3e6;min-height:16px}
 .hint{color:#9aa5bd;font-size:12px}#wstat{font-size:13px;color:#9aa5bd}.ledstart{width:70px!important}</style>
 <h2>Market Learner</h2>
-<p>Predicts only. It sends no orders and holds no key. Buy and Sell record your own fills.</p>
+<p>Predicts only. The page sends no order and holds no key. Buy and Sell record your own fills. Real orders stay off until you switch them on, and a small local signer holds the key.</p>
 <h3>Wallet: one account, three ledgers <span id="wstat">(no address yet)</span></h3>
 <p class="hint" style="margin:0 0 4px">One Hyperliquid account holds the money. Each section keeps its own ledger below: its own start, its own closed trades and its own balance. The board only reads the account value. It sends no order.</p>
 <div><input id="waddr" placeholder="0x... account address" size="34"><select id="wnet"><option value="mainnet">Mainnet</option><option value="testnet">Testnet</option></select></div>
 <div class="wrap"><table><thead><tr><th>Section</th><th>Start</th><th>Closed</th><th>Net</th><th>Balance</th></tr></thead><tbody id="wledgers"></tbody></table></div>
+<h3>Real orders <span id="livestat">(off, paper only)</span></h3>
+<p class="hint" style="margin:0 0 4px">The page still holds no key. Your API wallet key sits in <code>.env.local</code> next to <code>signer.py</code>, and the signer listens on 127.0.0.1 only. When this is on, each new portfolio trade sends a real market order, and its close sends a real close. The signer holds the leverage at the market's own cap (40X on BTC, not 1000X) and the order at your <code>LIVE_MAX_NOTIONAL</code>. So a real trade is smaller than the paper plan and its goal is further away. Start with a small cap.</p>
+<div><label><input id="liveon" type="checkbox"> Send real portfolio orders</label>
+<input id="livetok" placeholder="signer token" size="18" autocomplete="off"><button id="livecheck">Check the signer</button><button id="livecloseall">Close all real trades</button></div>
+<div id="livemsg" class="hint"></div>
 <input id="coin" value="BTC" size="10">
 <select id="pick"><option value="">pick a market…</option></select>
 <select id="hours"><option value="1">Learn last 1h</option><option value="3" selected>Learn last 3h</option><option value="12">Learn last 12h</option></select>
