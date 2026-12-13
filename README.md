@@ -116,8 +116,7 @@ Press a smaller goal button to trade now, or wait for a bigger move. With the Au
 the line says it in other words: `Goal auto: no goal works now. The best window (5 min)
 moves 0.03%, so even $0.50 would need 770X, above the 435X stop-loss limit.`
 
-The target never falls under the cost, so the amber cost warning does not appear with
-this rule.
+The target never falls under the cost, so a win can always pay it.
 
 ### The board only takes trades it can pay
 
