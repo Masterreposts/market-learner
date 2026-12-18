@@ -259,16 +259,29 @@ There are two ways to trade. The page itself always holds no key.
 **Let the board send the order** by switching on the local signer below. It needs a
 Hyperliquid **API wallet** key: it can trade but it cannot withdraw.
 
-### One wallet, three ledgers
+### One wallet, three sections and a real line
 
 Sub-accounts need $100,000 of volume on the master account, so the board does not use
-them. One account holds the money, and the board keeps a **ledger for each section**:
-scalper, portfolio and market maker.
+them. One account holds the money, and the board keeps a ledger for each section plus one
+for real money:
+
+| Line | What its balance means |
+|---|---|
+| Scalper | a plan: your paper Buy/Sell fills and auto paper |
+| Portfolio (paper) | a plan: the portfolio's paper trades |
+| Portfolio (real) | **money the signer really moved**. It starts at 0, so its balance is the real profit or loss |
+| Market maker | a plan: resting paper quotes |
+
+Real dollars and paper dollars never share a line, because the account value only matches
+the real line. The line beside the box says both: `Account $586.35 on mainnet. Real
++$1.20 net on 3 closed, paper +$54.00 on the rest. The paper dollars are not in the
+account.`
 
 - Put the account address in the **Wallet** box at the top. The board reads the account
   value from Hyperliquid. The call is public, so no key is needed.
-- Each ledger has its own **start** dollars, its own closed trades and its own balance.
-  A close pays the net of that trade into the ledger of its section.
+- Each line has its own **start** dollars, its own closed trades and its own balance.
+  A close pays the net of that trade into the line of its section: a real close pays into
+  **Portfolio (real)**, a paper close into **Portfolio (paper)**.
 - The line beside the box compares the three balances with the account value, so you can
   see which section earns and which one loses.
 - The ledgers are bookkeeping. They do not split the money on the exchange, and they do

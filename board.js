@@ -277,13 +277,18 @@ const callWord = call => call === "UP" ? "bull" : call === "DOWN" ? "bear" : "qu
 const WALLET_KEY = "ml:wallet", LEDGER_KEY = "ml:ledgers";
 const WALLET_NETS = { mainnet: "https://api.hyperliquid.xyz/info",
   testnet: "https://api.hyperliquid-testnet.xyz/info" };
-const LED_START = 20;                 // dollars each ledger starts with
+const LED_START = 20;                 // dollars each paper ledger starts with
+// The real line is money the signer really moved. It starts at 0, because its balance is
+// the real profit or loss, and it is the only line the account value can be compared with.
+// A paper line is a plan: its dollars are not in the account.
 const LEDGERS = [
   { id: "scalper", name: "Scalper", hint: "your Buy/Sell fills and auto paper" },
-  { id: "portfolio", name: "Portfolio", hint: "trades the goal scout finds" },
+  { id: "portfolio", name: "Portfolio (paper)", hint: "paper trades the goal scout finds" },
+  { id: "real", name: "Portfolio (real)", hint: "money the signer really moved", start: 0 },
   { id: "maker", name: "Market maker", hint: "resting quotes" }];
 const walletFresh = () => ({ addr: "", net: "mainnet" });
-const ledgersFresh = () => Object.fromEntries(LEDGERS.map(l => [l.id, { start: LED_START, net: 0, n: 0 }]));
+const ledgersFresh = () => Object.fromEntries(LEDGERS.map(l =>
+  [l.id, { start: l.start !== undefined ? l.start : LED_START, net: 0, n: 0 }]));
 function jsonIn(key, make) {
   try { const o = JSON.parse(localStorage.getItem(key));
     return o && typeof o === "object" ? o : make(); } catch { return make(); }
@@ -348,14 +353,17 @@ function walletShow() {
     if (b) b.textContent = "$" + (e.start + e.net).toFixed(2);
   });
   if (!st) return;
-  const sum = LEDGERS.reduce((a, l) => a + ledgerBal(l.id), 0);
+  // Only the real line is in the account. The paper lines are plans, so they are shown
+  // apart and never added to the real dollars.
+  const real = LEDGER.real.net, realN = LEDGER.real.n;
+  const paper = LEDGERS.filter(l => l.id !== "real").reduce((a, l) => a + LEDGER[l.id].net, 0);
   st.textContent = !WALLET.addr
     ? "(no address yet)"
     : walletErr ? `(read failed: ${walletErr})`
       : walletVal === null ? "(reading the account...)"
-        : `Account $${walletVal.toFixed(2)} on ${WALLET.net}: ledgers $${sum.toFixed(2)} ` +
-          (Math.abs(walletVal - sum) < 0.01 ? "match it."
-            : `${walletVal > sum ? "under" : "over"} it by $${Math.abs(walletVal - sum).toFixed(2)}.`);
+        : `Account $${walletVal.toFixed(2)} on ${WALLET.net}. Real ${money(real)} net on ` +
+          `${realN} closed, paper ${money(paper)} on the rest. The paper dollars are not ` +
+          "in the account.";
 }
 
 // ---------- REAL ORDERS (mainnet, off by default) ----------
@@ -642,7 +650,9 @@ function portClose(t, px, why, now = Date.now()) {
   const cost = t.real ? COST.taker : PLAN;
   const floor = t.real ? -N / (t.real.lev || 1) : -STAKE;   // a loss stops at the margin
   const net = Math.max(floor, (move - cost) / 100 * N);
-  ledgerAdd("portfolio", net);
+  // Real dollars and paper dollars go in different lines, so the account value can still
+  // be compared with the real line alone.
+  ledgerAdd(t.real ? "real" : "portfolio", net);
   PORT.open = PORT.open.filter(x => x !== t);
   PORT.done.unshift({ coin: t.coin, side: t.side, entry: t.entry, exit: px, why, closeT: now, net, move,
     real: t.real ? t.real.notional : null });
