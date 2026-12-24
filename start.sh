@@ -16,7 +16,13 @@ for i in $(seq 1 30); do
   sleep 1
 done
 mkdir -p /data/chrome-profile
-exec chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
-  --user-data-dir=/data/chrome-profile \
-  --window-size=1280,800 \
-  http://127.0.0.1:8787/board.html
+# Keep the trading bot alive: restart Chromium if it ever exits, so trading continues
+# even when no one is watching. The signer keeps running in the background.
+while true; do
+  chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
+    --user-data-dir=/data/chrome-profile \
+    --window-size=1280,800 \
+    http://127.0.0.1:8787/board.html
+  echo "chromium exited, restarting in 5s..." >&2
+  sleep 5
+done

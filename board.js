@@ -36,7 +36,7 @@ const GOALS = [0.25, 0.5, 1];              // net dollars above the stake
 // does not sit idle behind a goal that the stop-loss limit makes unreachable.
 const GOAL_AUTO = 0;
 const LEV_MIN = 1, LEV_MAX = 1000;           // the leverage range the plan may pick
-const CFG = { thr: 60, sl: 0.8, slAuto: true, goal: GOAL_AUTO };
+const CFG = { thr: 60, sl: 0.8, slAuto: true, goal: 0.25 };
 // The default stop loss follows the target: 1.5 times the target price move. So one
 // loss costs 1.5 wins, not 16, which is what a fixed 0.80% stop does against a 0.05%
 // target. The stop box keeps your own value once you change it.
@@ -513,13 +513,17 @@ async function liveClose(t) {
 function portAdopt(p, now = Date.now()) {
   const px = +p.entryPx, N = Math.abs(+p.positionValue || 0), lev = Math.max(1, +p.lev || 1);
   if (!(px > 0) || !(N > 0)) return null;
-  // An adopted position keeps its own exit rule. It gets no target and no stop, so the
-  // board can never close it at a stop you never chose. It closes only when you press
-  // Close on its row, or when the real position is already gone.
-  const t = { coin: p.coin, side: +p.szi > 0 ? "LONG" : "SHORT", goal: null, lev, w: 20,
-    score: null, pct: 0, stopPct: 0, entry: px, openT: now, own: true, target: null, stop: null,
-    why: "adopted a real position you entered; the board will not close it",
+  // An adopted position is a real position you entered by hand. It keeps following the
+  // exchange on side and size, but it now carries a $0.25 target and stop, so the board
+  // closes it by itself when that target or stop is reached. It never eats a portfolio
+  // slot, and it does not use the time window, because you chose the entry.
+  const goal = 0.25;
+  const t = { coin: p.coin, side: +p.szi > 0 ? "LONG" : "SHORT", goal, lev, w: 20,
+    score: null, pct: 0, stopPct: 0, entry: px, openT: now, own: false, target: null, stop: null,
+    why: "adopted a real position; auto-closes at the $0.25 target or stop",
     real: { sz: Math.abs(+p.szi), notional: N, lev, px, at: now, adopted: true } };
+  const lv = realLevels(t, px, N, lev, goal);
+  Object.assign(t, lv);
   PORT.open.push(t); portSave(); portShow();
   return t;
 }
@@ -558,7 +562,7 @@ async function liveSync() {
       }
       const side = +p.szi > 0 ? "LONG" : "SHORT", N = Math.abs(+p.positionValue || 0);
       if (side !== t.side) {
-        if (t.own) {          // your own trade: follow the exchange and leave it open
+        if (t.real && t.real.adopted) {   // an adopted trade follows your flip and stays open
           t.side = side; t.real.sz = Math.abs(+p.szi);
           portSave(); portShow();
           notes.push(`${t.coin}: you flipped it, so the board took the real side`);
@@ -574,8 +578,8 @@ async function liveSync() {
       // only its size follows; a trade the board opened gets its target and stop reworked.
       if (N > 0 && Math.abs(N - t.real.notional) > Math.max(0.5, 0.02 * t.real.notional)) {
         const lev = Math.max(1, +p.lev || t.real.lev);
-        t.real.notional = N; t.real.lev = lev; t.real.sz = Math.abs(+p.szi); t.real.adopted = true;
-        if (!t.own) Object.assign(t, realLevels(t, +p.entryPx || t.entry, N, lev));
+        t.real.notional = N; t.real.lev = lev; t.real.sz = Math.abs(+p.szi);
+        Object.assign(t, realLevels(t, +p.entryPx || t.entry, N, lev, t.goal || 0.25));
         portSave(); portShow();
         notes.push(`${t.coin}: the real size is $${N.toFixed(2)}, so the board took it`);
       }
@@ -605,13 +609,14 @@ async function liveSync() {
 // Close a real position the board adopted from your own entry. You decide the exit, so the
 // board sends the close only when you press the button.
 async function closeOwn(coin) {
-  const t = PORT.open.find(x => x.coin === coin && x.own);
+  const t = PORT.open.find(x => x.coin === coin && x.real && x.real.adopted);
   if (!t) return null;
   liveMsg(`Closing the real ${coin}...`);
   try {
     const d = await liveApi("/close", { coin });
     if (!d.ok) throw new Error((d.closed && d.closed[0] && d.closed[0].now) || d.error || "refused");
     liveSkipSet(coin);
+    t.realClosed = true;
     portClose(t, t.now || t.entry, "closed by you");
     liveMsg(`Real ${coin} closed: ${d.closed[0] ? d.closed[0].now : "done"}.`);
     return true;
@@ -642,7 +647,7 @@ const portFresh = () => ({ open: [], done: [] });
 // Adopted positions are followed, not traded by the board: they keep their own exit
 // rule and never close themselves. They must not eat a portfolio slot, or a single
 // real position you opened by hand would stop the portfolio from ever trading.
-const portSlotCount = () => PORT.open.filter(t => !t.own).length;
+const portSlotCount = () => PORT.open.filter(t => !(t.real && t.real.adopted)).length;
 function portLoad() {
   let raw = null;
   try { raw = JSON.parse(localStorage.getItem(PORT_KEY)); } catch {}
@@ -760,7 +765,7 @@ function portClose(t, px, why, now = Date.now()) {
   portSave();
   // A real position the board opened is closed here too, and the check skips it for two
   // minutes so the close still on its way is not adopted back. Your own trade is yours.
-  if (t.real && !t.own) { liveSkipSet(t.coin); liveClose(t); }
+  if (t.real && !t.own && !t.realClosed) { liveSkipSet(t.coin); liveClose(t); }
   return `Closed ${t.coin} ${t.side} at ${px}: ${money(net)}`;
 }
 // Check the open trades against fresh 1-minute candles. Stop before target: one candle
@@ -775,11 +780,14 @@ async function portTick() {
       const hi = Math.max(...w.map(b => +b.h)), lo = Math.min(...w.map(b => +b.l));
       const px = +k[k.length - 1].c;
       t.now = px; t.moved = (px / t.entry - 1) * 100 * (t.side === "LONG" ? 1 : -1);
-      if (t.own) continue;      // your own trade: the board does not close it, and it has no stop
+      // Legacy adopted trades (saved before this change) have no target or stop: they
+      // close only when the real position is gone, which liveSync handles below.
+      if (t.own && !(t.real && t.real.adopted) && (!t.target || !t.stop)) continue;
       const up = t.side === "LONG";
+      const adopted = !!(t.real && t.real.adopted);
       if (up ? lo <= t.stop : hi >= t.stop) portClose(t, t.stop, "stop loss", now);
       else if (up ? hi >= t.target : lo <= t.target) portClose(t, t.target, "goal reached", now);
-      else if (now - t.openT > t.w * M) portClose(t, px, "window over, closed at market", now);
+      else if (!adopted && now - t.openT > t.w * M) portClose(t, px, "window over, closed at market", now);
     } catch {}
   }
   if (LIVE.on) await liveSync();     // the real positions must match these open trades
@@ -795,9 +803,10 @@ function portShow() {
     `<td>${new Date(t.openT).toLocaleTimeString()}</td>` +
     `<td>${pxS(t.entry)}</td><td>${t.now ? pxS(t.now) : "…"}</td>` +
     `<td>${t.goal ? "$" + t.goal.toFixed(2) : "-"}</td>` +
-    `<td>${t.own ? "you exit" : pxS(t.target)}</td><td>${t.own ? "-" : pxS(t.stop)}</td>` +
+    `<td>${(t.own && !(t.real && t.real.adopted)) ? "you exit" : pxS(t.target)}</td>` +
+    `<td>${(t.own && !(t.real && t.real.adopted)) ? "-" : pxS(t.stop)}</td>` +
     `<td>${t.moved === undefined || Math.abs(t.moved) < 0.005 ? "0.00%" : sgn(t.moved)}</td>` +
-    `<td>${t.own ? `<button class="goalbtn" data-closecoin="${t.coin}">Close</button>` : ""}</td></tr>`).join("") ||
+    `<td>${((t.own || (t.real && t.real.adopted)) ? `<button class="goalbtn" data-closecoin="${t.coin}">Close</button>` : "")}</td></tr>`).join("") ||
     `<tr><td colspan="10">No open trade. It opens one when a market from the goal scout pays.</td></tr>`;
   open.onclick = e => {        // one listener, set again on every draw
     const b = e.target.closest("button[data-closecoin]");
