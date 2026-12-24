@@ -536,6 +536,7 @@ async function liveClose(t) {
 // A ready board trade for a real position the board does not know: a lost order reply, a
 // page reload, or an order you placed yourself. The entry price comes from the exchange.
 function portAdopt(p, now = Date.now()) {
+  if (SKIP_COINS.has(p.coin)) return null;   // BTC/ETH are never adopted
   const px = +p.entryPx, N = Math.abs(+p.positionValue || 0), lev = Math.max(1, +p.lev || 1);
   if (!(px > 0) || !(N > 0)) return null;
   // An adopted position is a real position you entered by hand. It keeps following the
@@ -613,6 +614,11 @@ async function liveSync() {
     // 2. Every real position must have a board trade. Adopt it, or close it.
     for (const [coin, p] of pos) {
       if (liveSkip(coin)) continue;
+      if (SKIP_COINS.has(coin)) {       // do not adopt BTC/ETH; close them so margin stays free
+        try { await liveApi("/close", { coin }); liveSkipSet(coin);
+          notes.push(`${coin}: closed (not adopted)`); } catch (e) { notes.push(`${coin}: could not be closed (${e.message})`); }
+        continue;
+      }
       const t = portAdopt(p);
       if (t) { notes.push(`${coin}: adopted the real position ($${Math.abs(+p.positionValue).toFixed(2)})`); continue; }
       try {
@@ -666,6 +672,7 @@ async function liveCloseAll() {
 // on the best of them by itself, and closes it at the goal (take profit) or at the stop.
 // One trade at a time for now. Set PORT_MAX to 4 for one trade plus three extra.
 const PORT_MAX = 4;
+const SKIP_COINS = new Set(["BTC", "ETH"]);   // never adopt or scout these; the user trades them by hand
 const PORT_KEY = "ml:portfolio";
 const PORT_DONE_MAX = 30;
 const portFresh = () => ({ open: [], done: [] });
@@ -1586,7 +1593,8 @@ if (typeof document !== "undefined") {
     $("goalscoute").textContent = "(scanning…)";
     try {
       const m = await markets();
-      const list = byVolume(m.main, SCAN_MAIN).concat(byVolume(m.xyz, SCAN_XYZ));
+      const list = byVolume(m.main, SCAN_MAIN).concat(byVolume(m.xyz, SCAN_XYZ))
+        .filter(c => !SKIP_COINS.has(c.name));
       const rows = [], pays = [], want = S ? goalOf(S) : GOAL_AUTO;
       for (let i = 0; i < list.length; i += 6) {
         if (i) await new Promise(r => setTimeout(r, 300));
