@@ -1,0 +1,19 @@
+#!/bin/sh
+set -e
+export SIGNER_HOST=0.0.0.0
+cd /app
+if command -v dbus-daemon >/dev/null 2>&1; then
+  mkdir -p /run/dbus
+  dbus-daemon --system 2>/dev/null || true
+fi
+python3 signer.py &
+SIGNER_PID=$!
+for i in $(seq 1 30); do
+  if curl -s http://127.0.0.1:8787/health >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+mkdir -p /data/chrome-profile
+exec chromium --headless=new --no-sandbox --disable-gpu --disable-dev-shm-usage \
+  --user-data-dir=/data/chrome-profile \
+  --window-size=1280,800 \
+  http://127.0.0.1:8787/board.html

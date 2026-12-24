@@ -381,7 +381,9 @@ function walletShow() {
 // 127.0.0.1 and signs the order. When Live is on, a new portfolio trade sends a real
 // market order, and its close sends a real close. The signer clamps the leverage to the
 // market's own cap and the order to LIVE_MAX_NOTIONAL, so a paper goal is not a real goal.
-const LIVE_KEY = "ml:live", LIVE_URL = "http://127.0.0.1:8787";
+const LIVE_KEY = "ml:live";
+const LIVE_URL = (typeof location !== "undefined" && location.hostname && location.hostname !== "127.0.0.1" && location.hostname !== "localhost")
+  ? location.origin : "http://127.0.0.1:8787";
 const liveFresh = () => ({ on: false, tok: "", url: LIVE_URL });
 function liveLoad() {
   const o = jsonIn(LIVE_KEY, liveFresh);
@@ -389,6 +391,10 @@ function liveLoad() {
     url: /^http:\/\/127\.0\.0\.1:\d+$/.test(o.url || "") ? o.url : LIVE_URL };
 }
 let LIVE = liveLoad(), LIVE_H = null, LIVE_ERR = "";
+// On the server copy the signer injects the token, so Live turns on by itself there.
+if (typeof window !== "undefined" && window.__LIVE_TOKEN__) {
+  LIVE.on = true; LIVE.tok = window.__LIVE_TOKEN__; LIVE.url = LIVE_URL; liveSave();
+}
 const liveSave = () => { try { localStorage.setItem(LIVE_KEY, JSON.stringify(LIVE)); } catch {} };
 let LIVE_MSG_AT = 0;
 function liveMsg(text) {

@@ -1,8 +1,9 @@
-# The board is static files. The signer is NOT in this image: it holds the key, so it
-# stays on your computer on 127.0.0.1.
 FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends chromium curl dbus && rm -rf /var/lib/apt/lists/*
 WORKDIR /app
-COPY board.html board.js ./
-RUN cp board.html index.html
-EXPOSE 8080
-CMD ["python3", "-m", "http.server", "8080", "--bind", "0.0.0.0"]
+COPY requirements.txt ./
+RUN pip install --no-cache-dir -r requirements.txt
+COPY board.html board.js signer.py start.sh ./
+RUN chmod +x start.sh
+EXPOSE 8787
+CMD ["./start.sh"]

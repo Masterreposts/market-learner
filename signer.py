@@ -54,6 +54,7 @@ KEY = (os.environ.get("HL_API_KEY") or os.environ.get("HL_AGENT_PRIVATE_KEY") or
 TOKEN = (os.environ.get("SIGNER_TOKEN") or "").strip()
 MAX_NOTIONAL = float(os.environ.get("LIVE_MAX_NOTIONAL") or 25)
 PORT = int(os.environ.get("SIGNER_PORT") or 8787)
+HOST = os.environ.get("SIGNER_HOST") or "127.0.0.1"
 ORIGINS = [o.strip() for o in (os.environ.get("ALLOW_ORIGINS") or "").split(",") if o.strip()]
 
 if not KEY or not TOKEN:
@@ -244,6 +245,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(404, {"error": name + " is not next to signer.py"})
         with open(fp, "rb") as f:
             raw = f.read()
+        # On the machine itself the signer hands the board its token so Live turns on
+        # by itself there. Remote visitors never get the token.
+        if name == "board.html" and self.client_address and self.client_address[0] in ("127.0.0.1", "::1") and TOKEN:
+            inject = ('<script>window.__LIVE_TOKEN__ = ' + json.dumps(TOKEN) + ';</script>').encode()
+            raw = raw.replace(b"</head>", inject + b"</head>", 1)
         self.send_response(200)
         self.send_header("Content-Type", "text/html" if name.endswith(".html") else "text/javascript")
         self.send_header("Content-Length", str(len(raw)))
@@ -275,7 +281,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if not ACCOUNT:
         sys.stderr.write("HL_ACCOUNT_ADDRESS is empty: set it, or the agent key may not trade.\n")
-    srv = ThreadingHTTPServer(("127.0.0.1", PORT), Handler)
+            srv = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"signer up on http://127.0.0.1:{PORT} ({NET}), signer {WALLET.address}, "
           f"account {ACCOUNT or 'unset'}, max ${MAX_NOTIONAL:.2f} per order")
     srv.serve_forever()
