@@ -1517,9 +1517,8 @@ if (typeof document !== "undefined") {
         });
       }
       rows.sort((a, b) => b.worth - a.worth);
-      // Strongest signal first: highest model score among markets that can pay the goal
-      // with the stop under the stake. A stronger call is the more probable one.
-      pays.sort((a, b) => b.score - a.score || b.goal - a.goal || a.lev - b.lev);
+      // Open trades for the first market in the goal scout call, always, in scan order.
+      // Do not re-rank by score: the first market with a call is the default trade.
       // The portfolio takes the best market from the scout while a slot is free, then
       // checks its open trades with fresh prices.
       if (PORT.open.length < PORT_MAX)
