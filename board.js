@@ -644,15 +644,26 @@ const PORT_MAX = 1;
 const PORT_KEY = "ml:portfolio";
 const PORT_DONE_MAX = 30;
 const portFresh = () => ({ open: [], done: [] });
-// Adopted positions are followed, not traded by the board: they keep their own exit
-// rule and never close themselves. They must not eat a portfolio slot, or a single
-// real position you opened by hand would stop the portfolio from ever trading.
-const portSlotCount = () => PORT.open.filter(t => !(t.real && t.real.adopted)).length;
+// A trade saved before the auto-close change may be an adopted position with no target or
+// stop. Give it the $0.25 goal so it auto-closes like a new adopted trade.
+function portNormalize(t) {
+  if (!t || !t.coin || !t.entry) return null;
+  if (t.real && t.real.adopted && (!t.target || !t.stop)) {
+    t.goal = 0.25;
+    try { Object.assign(t, realLevels(t, +t.entry, +t.real.notional, Math.max(1, +t.real.lev || +t.lev || 1), 0.25)); } catch {}
+  }
+  return (t.own || (t.target && t.stop)) ? t : null;
+}
+// Adopted positions are followed, not traded by the board: they now carry their own
+// $0.25 target and stop and auto-close, but they still take no portfolio slot. A slot is
+// used by a trade the board opened (paper or real). Adopted trades, old or new, never
+// count, or one real position you entered by hand would stop the portfolio trading.
+const portSlotCount = () => PORT.open.filter(t => !t.own && !(t.real && t.real.adopted)).length;
 function portLoad() {
   let raw = null;
   try { raw = JSON.parse(localStorage.getItem(PORT_KEY)); } catch {}
   const p = raw && Array.isArray(raw.open) ? raw : portFresh();
-  p.open = p.open.filter(t => t && t.coin && t.entry && (t.own || (t.target && t.stop)));
+  p.open = (p.open || []).map(portNormalize).filter(Boolean);
   p.done = Array.isArray(p.done) ? p.done.slice(0, PORT_DONE_MAX) : [];
   return p;
 }
@@ -678,7 +689,7 @@ function statePull() {
       .then(r => r.ok ? r.json() : null)
       .then(d => {
         if (d && Array.isArray(d.open)) {
-          PORT.open = d.open.filter(t => t && t.coin && t.entry && (t.own || (t.target && t.stop)));
+          PORT.open = (d.open || []).map(portNormalize).filter(Boolean);
           PORT.done = Array.isArray(d.done) ? d.done.slice(0, PORT_DONE_MAX) : [];
           portSaveLocal();
           try { portShow(); } catch {}
@@ -735,7 +746,7 @@ function portPick(name, side, now = Date.now()) {
   if (!h) return { ok: false, msg: `${name} is not in the goal scout list now.` };
   if (PORT.open.some(t => t.coin === name)) return { ok: false, msg: `${name} already has an open trade.` };
   if (portSlotCount() >= PORT_MAX)
-    return { ok: false, msg: `A trade is already open (${PORT.open.filter(t => !t.own)[0]?.coin || PORT.open[0].coin}). It closes at target or stop first.` };
+    return { ok: false, msg: `A trade is already open (${PORT.open.filter(t => !t.own && !(t.real && t.real.adopted))[0]?.coin || PORT.open[0]?.coin}). It closes at target or stop first.` };
   if (!portOpen(h, now, side)) return { ok: false, msg: `Could not open ${name}.` };
   const t = PORT.open[PORT.open.length - 1];
   const msg = `${LIVE.on ? "Real order sent to the signer" : "Paper trade"}: ${t.side} ${t.coin} ` +
