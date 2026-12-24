@@ -538,17 +538,14 @@ function portAdopt(p, now = Date.now()) {
   if (SKIP_COINS.has(p.coin)) return null;   // BTC/ETH are never adopted
   const px = +p.entryPx, N = Math.abs(+p.positionValue || 0), lev = Math.max(1, +p.lev || 1);
   if (!(px > 0) || !(N > 0)) return null;
-  // An adopted position is a real position you entered by hand. It keeps following the
-  // exchange on side and size, but it now carries a $0.25 target and stop, so the board
-  // closes it by itself when that target or stop is reached. It never eats a portfolio
-  // slot, and it does not use the time window, because you chose the entry.
-  const goal = 0.25;
-  const t = { coin: p.coin, side: +p.szi > 0 ? "LONG" : "SHORT", goal, lev, w: 20,
-    score: null, pct: 0, stopPct: 0, entry: px, openT: now, target: null, stop: null,
-    why: "adopted a real position; auto-closes at the $0.25 target or stop",
+  // An adopted position keeps its own exit rule. It gets no target and no stop, so the
+  // board can never close it at a stop you never chose. It closes only when you press
+  // Close on its row, or when the real position is already gone. It never eats a
+  // portfolio slot, and it does not use the time window, because you chose the entry.
+  const t = { coin: p.coin, side: +p.szi > 0 ? "LONG" : "SHORT", goal: null, lev, w: 20,
+    score: null, pct: 0, stopPct: 0, entry: px, openT: now, own: true, target: null, stop: null,
+    why: "adopted a real position you entered; the board will not close it",
     real: { sz: Math.abs(+p.szi), notional: N, lev, px, at: now, adopted: true } };
-  const lv = realLevels(t, px, N, lev, goal);
-  Object.assign(t, lv);
   PORT.open.push(t); portSave(); portShow();
   return t;
 }
@@ -587,7 +584,7 @@ async function liveSync() {
       }
       const side = +p.szi > 0 ? "LONG" : "SHORT", N = Math.abs(+p.positionValue || 0);
       if (side !== t.side) {
-        if (t.real && t.real.adopted) {   // an adopted trade follows your flip and stays open
+        if (t.own || (t.real && t.real.adopted)) {   // your own trade: follow the exchange and leave it open
           t.side = side; t.real.sz = Math.abs(+p.szi);
           portSave(); portShow();
           notes.push(`${t.coin}: you flipped it, so the board took the real side`);
@@ -599,11 +596,12 @@ async function liveSync() {
         notes.push(`${t.coin}: the real side did not match, so the board closed it`);
         continue;
       }
-      // The exchange is the truth about size: take its size and rework target/stop.
+      // The exchange is the truth about size. Your own trade keeps its own exit rule, so
+      // only its size follows; a trade the board opened gets its target and stop reworked.
       if (N > 0 && Math.abs(N - t.real.notional) > Math.max(0.5, 0.02 * t.real.notional)) {
         const lev = Math.max(1, +p.lev || t.real.lev);
         t.real.notional = N; t.real.lev = lev; t.real.sz = Math.abs(+p.szi);
-        Object.assign(t, realLevels(t, +p.entryPx || t.entry, N, lev, t.goal || 0.25));
+        if (!t.own) Object.assign(t, realLevels(t, +p.entryPx || t.entry, N, lev, t.goal || 0.25));
         portSave(); portShow();
         notes.push(`${t.coin}: the real size is $${N.toFixed(2)}, so the board took it`);
       }
@@ -674,21 +672,20 @@ const SKIP_COINS = new Set(["BTC", "ETH"]);   // never adopt or scout these; the
 const PORT_KEY = "ml:portfolio";
 const PORT_DONE_MAX = 30;
 const portFresh = () => ({ open: [], done: [] });
-// A trade saved before the auto-close change may be an adopted position with no target or
-// stop. Give it the $0.25 goal so it auto-closes like a new adopted trade.
+// A trade saved before this change may be an adopted position. Keep its own exit rule:
+// no target and no stop, so it never auto-closes.
 function portNormalize(t) {
   if (!t || !t.coin || !t.entry) return null;
   if (t.real && t.real.adopted && (!t.target || !t.stop)) {
-    t.goal = 0.25;
-    try { Object.assign(t, realLevels(t, +t.entry, +t.real.notional, Math.max(1, +t.real.lev || +t.lev || 1), 0.25)); } catch {}
+    t.own = true; t.goal = null; t.target = null; t.stop = null;
   }
-  return (t.target && t.stop) ? t : null;
+  return (t.own || (t.target && t.stop)) ? t : null;
 }
 // Adopted positions are followed, not traded by the board: they now carry their own
 // $0.25 target and stop and auto-close, but they still take no portfolio slot. A slot is
 // used by a trade the board opened (paper or real). Adopted trades, old or new, never
 // count, or one real position you entered by hand would stop the portfolio trading.
-const portSlotCount = () => PORT.open.filter(t => !(t.real && t.real.adopted)).length;
+const portSlotCount = () => PORT.open.filter(t => !t.own && !(t.real && t.real.adopted)).length;
 function portLoad() {
   let raw = null;
   try { raw = JSON.parse(localStorage.getItem(PORT_KEY)); } catch {}
@@ -703,13 +700,15 @@ let SCOUT = new Map();               // last goal-scout rows, by market name
 function portSaveLocal() { try { localStorage.setItem(PORT_KEY, JSON.stringify(PORT)); } catch {} }
 function portSave() {
   portSaveLocal();
-  // Share the portfolio with the server so a visitor's page can follow the bot's trades.
+  // Share the portfolio and the last scout results with the server so a visitor's page
+  // can follow the bot's trades and see which markets the scout found.
   try {
+    const payload = Object.assign({}, PORT, { scout: Array.from(SCOUT.values()) });
     fetch(LIVE.url + "/state", {
       method: "POST",
       headers: Object.assign({ "Content-Type": "application/json" },
         LIVE.tok ? { "x-signer-token": LIVE.tok } : {}),
-      body: JSON.stringify(PORT)
+      body: JSON.stringify(payload)
     }).catch(() => {});
   } catch {}
 }
@@ -723,6 +722,10 @@ function statePull() {
           PORT.done = Array.isArray(d.done) ? d.done.slice(0, PORT_DONE_MAX) : [];
           portSaveLocal();
           try { portShow(); } catch {}
+        }
+        if (d && Array.isArray(d.scout)) {
+          SCOUT = new Map(d.scout.map(h => [h.name, h]));
+          try { scoutRender(d.scout); } catch {}
         }
       }).catch(() => {});
   } catch {}
@@ -748,6 +751,29 @@ function scoutShow() {
   if (typeof document === "undefined") return;
   const el = document.getElementById("scoutwallet");
   if (el) el.textContent = scoutWalletLine();
+}
+// Draw the goal scout table from a list of paying markets. Used by scan() and by
+// statePull(), so a visitor's page shows the same markets the server's bot found.
+function scoutRender(pays) {
+  if (typeof document === "undefined") return;
+  const gs = document.getElementById("goalscout");
+  if (!gs) return;
+  gs.innerHTML = (pays || []).slice(0, 20).map(h =>
+    `<tr><td><a href="#" data-coin="${h.name}" style="color:#7d9bff">${h.name}</a></td>` +
+    `<td>${h.call === "UP" ? "🟢" : "🔴"} ${callWord(h.call)}</td>` +
+    `<td>${h.score}%</td><td>$${(+h.goal).toFixed(2)}</td>` +
+    `<td>${h.w} min</td><td>${h.lev}X</td><td>${(+h.pct).toFixed(2)}%</td>` +
+    `<td><button class="goalbtn buy" data-buycoin="${h.name}" data-side="LONG">Buy</button>` +
+    `<button class="goalbtn sell" data-buycoin="${h.name}" data-side="SHORT">Sell</button></td></tr>`).join("") ||
+    `<tr><td colspan="8">No market pays the goal with a signal now.</td></tr>`;
+  gs.onclick = e => {
+    const b = e.target.closest("button[data-side]");
+    if (b) portPick(b.dataset.buycoin, b.dataset.side);
+  };
+  // link coin names
+  gs.querySelectorAll("a[data-coin]").forEach(a => { a.onclick = e => {
+    e.preventDefault(); const c = document.getElementById("coin"); if (c) c.value = a.dataset.coin; };
+  });
 }
 
 // Open one trade on a goal-scout market. Only when a slot is free and the market
@@ -776,7 +802,7 @@ function portPick(name, side, now = Date.now()) {
   if (!h) return { ok: false, msg: `${name} is not in the goal scout list now.` };
   if (PORT.open.some(t => t.coin === name)) return { ok: false, msg: `${name} already has an open trade.` };
   if (portSlotCount() >= PORT_MAX)
-    return { ok: false, msg: `A trade is already open (${PORT.open.filter(t => !(t.real && t.real.adopted))[0]?.coin || PORT.open[0]?.coin}). It closes at target or stop first.` };
+    return { ok: false, msg: `A trade is already open (${PORT.open.filter(t => !t.own && !(t.real && t.real.adopted))[0]?.coin || PORT.open[0]?.coin}). It closes at target or stop first.` };
   if (!portOpen(h, now, side)) return { ok: false, msg: `Could not open ${name}.` };
   const t = PORT.open[PORT.open.length - 1];
   const msg = `${LIVE.on ? "Real order sent to the signer" : "Paper trade"}: ${t.side} ${t.coin} ` +
@@ -806,7 +832,7 @@ function portClose(t, px, why, now = Date.now()) {
   portSave();
   // A real position the board opened is closed here too, and the check skips it for two
   // minutes so the close still on its way is not adopted back. Your own trade is yours.
-  if (t.real && !t.realClosed) { liveSkipSet(t.coin); liveClose(t); }
+  if (t.real && !t.own && !t.realClosed) { liveSkipSet(t.coin); liveClose(t); }
   return `Closed ${t.coin} ${t.side} at ${px}: ${money(net)}`;
 }
 // Check the open trades against fresh 1-minute candles. Stop before target: one candle
@@ -821,6 +847,7 @@ async function portTick() {
       const hi = Math.max(...w.map(b => +b.h)), lo = Math.min(...w.map(b => +b.l));
       const px = +k[k.length - 1].c;
       t.now = px; t.moved = (px / t.entry - 1) * 100 * (t.side === "LONG" ? 1 : -1);
+      if (t.own && !(t.real && t.real.adopted) && (!t.target || !t.stop)) continue;   // your own trade: the board does not close it
       const up = t.side === "LONG";
       const adopted = !!(t.real && t.real.adopted);
       if (up ? lo <= t.stop : hi >= t.stop) portClose(t, t.stop, "stop loss", now);
@@ -841,10 +868,10 @@ function portShow() {
     `<td>${new Date(t.openT).toLocaleTimeString()}</td>` +
     `<td>${pxS(t.entry)}</td><td>${t.now ? pxS(t.now) : "…"}</td>` +
     `<td>${t.goal ? "$" + t.goal.toFixed(2) : "-"}</td>` +
-    `<td>${pxS(t.target)}</td>` +
-    `<td>${pxS(t.stop)}</td>` +
+    `<td>${(t.own && !(t.real && t.real.adopted)) ? "you exit" : pxS(t.target)}</td>` +
+    `<td>${(t.own && !(t.real && t.real.adopted)) ? "-" : pxS(t.stop)}</td>` +
     `<td>${t.moved === undefined || Math.abs(t.moved) < 0.005 ? "0.00%" : sgn(t.moved)}</td>` +
-    `<td>${((t.real && t.real.adopted) ? `<button class="goalbtn" data-closecoin="${t.coin}">Close</button>` : "")}</td></tr>`).join("") ||
+    `<td>${((t.own || (t.real && t.real.adopted)) ? `<button class="goalbtn" data-closecoin="${t.coin}">Close</button>` : "")}</td></tr>`).join("") ||
     `<tr><td colspan="10">No open trade. It opens one when a market from the goal scout pays.</td></tr>`;
   open.onclick = e => {        // one listener, set again on every draw
     const b = e.target.closest("button[data-closecoin]");
@@ -1618,22 +1645,9 @@ if (typeof document !== "undefined") {
       await portTick();
       // The goal scout: the markets that pay the goal now, for the same 45 minutes.
       SCOUT = new Map(pays.map(h => [h.name, h]));
-      const gs = $("goalscout");
-      if (gs) {
-        gs.innerHTML = pays.slice(0, 20).map(h =>
-          `<tr><td><a href="#" data-coin="${h.name}" style="color:#7d9bff">${h.name}</a></td>` +
-          `<td>${h.call === "UP" ? "🟢" : "🔴"} ${callWord(h.call)}</td>` +
-          `<td>${h.score}%</td><td>$${h.goal.toFixed(2)}</td>` +
-          `<td>${h.w} min</td><td>${h.lev}X</td><td>${h.pct.toFixed(2)}%</td>` +
-          `<td><button class="goalbtn buy" data-buycoin="${h.name}" data-side="LONG">Buy</button>` +
-          `<button class="goalbtn sell" data-buycoin="${h.name}" data-side="SHORT">Sell</button></td></tr>`).join("") ||
-          `<tr><td colspan="8">No market pays the goal with a signal now.</td></tr>`;
-        gs.onclick = e => {
-          const b = e.target.closest("button[data-side]");
-          if (b) portPick(b.dataset.buycoin, b.dataset.side);
-        };
-      }
-      linkCoins(gs);
+      scoutRender(pays);
+      linkCoins(document.getElementById("goalscout"));
+      portSave();
       const ge = $("goalscoute");
       if (ge) ge.textContent = `(${pays.length} of ${rows.length} markets, ` +
         `${new Date().toLocaleTimeString()})`;
@@ -1686,9 +1700,11 @@ if (typeof document !== "undefined") {
   }
   // Keep it running: remember the last coin and start it when the page opens, so you do
   // not press Start on every session. Stop still stops it until the page is opened again.
-  // Only the server's own browser (which holds the signer token) runs the bot. A visitor's
-  // page just follows the bot's trades from the server.
-  if (typeof window !== "undefined" && window.__LIVE_TOKEN__) {
+  // The server's own browser (which holds the signer token) runs the bot. A browser on
+  // the same machine (127.0.0.1) also runs it, so you see the scout, the market maker
+  // and the paper trades without pressing Start. A remote visitor just follows the bot.
+  const local = typeof location !== "undefined" && (location.hostname === "127.0.0.1" || location.hostname === "localhost");
+  if (typeof window !== "undefined" && (window.__LIVE_TOKEN__ || local)) {
     try { const last = localStorage.getItem("ml:lastcoin"); if (last) $("coin").value = last; } catch {}
     // Recover open trades from the server only if this browser lost its state.
     try { const raw = JSON.parse(localStorage.getItem(PORT_KEY) || "{}");
