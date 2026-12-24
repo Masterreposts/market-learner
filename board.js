@@ -56,14 +56,14 @@ const winMin = state => plan(state).w;
 const suggestSl = pct => Math.min(100, Math.max(0.02, Math.round(SL_RATIO * pct * 1000) / 1000));
 const p3 = x => String(+Number(x).toFixed(3));      // 0.075, 0.8, 12.5
 const fresh = () => ({ w: Array(N).fill(0), log: [], pending: [], last: 0,
-  pos: null, trades: [], auto: false, cfg: { ...CFG }, blockUntil: 0 });
+  pos: null, trades: [], auto: true, cfg: { ...CFG }, blockUntil: 0 });
 function load(raw) {                 // older saved states have no pos, trades or auto
   const s = raw || fresh();
   s.log = s.log || []; s.pending = s.pending || [];
   s.pos = s.pos || null; s.trades = s.trades || [];
   // A trade with no window can never get a run measured, so it must not count.
   s.trades = s.trades.filter(t => t.runUntil);
-  s.auto = !!s.auto; s.blockUntil = s.blockUntil || 0;
+  s.auto = s.auto === undefined ? true : !!s.auto; s.blockUntil = s.blockUntil || 0;
   const c = s.cfg || {};
   if (c.tp !== undefined || c.baseTp !== undefined || c.tpScale !== undefined || c.tpAuto !== undefined) {
     // old shape: fractions, and three take-profit fields. Convert to the one rule.
@@ -1502,7 +1502,9 @@ if (typeof document !== "undefined") {
         });
       }
       rows.sort((a, b) => b.worth - a.worth);
-      pays.sort((a, b) => b.goal - a.goal || b.score - a.score || a.lev - b.lev);
+      // Strongest signal first: highest model score among markets that can pay the goal
+      // with the stop under the stake. A stronger call is the more probable one.
+      pays.sort((a, b) => b.score - a.score || b.goal - a.goal || a.lev - b.lev);
       // The portfolio takes the best market from the scout while a slot is free, then
       // checks its open trades with fresh prices.
       if (PORT.open.length < PORT_MAX)
