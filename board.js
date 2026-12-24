@@ -147,14 +147,23 @@ function scanRow(name, k) {
     worth: Math.abs(score) * move };                          // percent, if the call is right
 }
 
-async function candles(coin, minutes) {
-  const now = Date.now();
-  const res = await fetch(API, { method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ type: "candleSnapshot",
-      req: { coin, interval: "1m", startTime: now - minutes * M, endTime: now } }) });
-  if (!res.ok) throw new Error("HTTP " + res.status);
-  return (await res.json()).filter(k => k.T < now);   // finished candles only
+async function candles(coin, minutes, tries = 3) {
+  for (let i = 0; i < tries; i++) {
+    try {
+      const now = Date.now();
+      const res = await fetch(API, { method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ type: "candleSnapshot",
+          req: { coin, interval: "1m", startTime: now - minutes * M, endTime: now } }) });
+      if (res.status === 429) { await new Promise(r => setTimeout(r, 1500 + i * 1500)); continue; }
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return (await res.json()).filter(k => k.T < now);   // finished candles only
+    } catch (e) {
+      if (i === tries - 1) throw e;
+      await new Promise(r => setTimeout(r, 1000 + i * 1000));
+    }
+  }
+  throw new Error("HTTP 429");
 }
 
 const lastPx = () => CH.length ? +CH[CH.length - 1].c : null;
@@ -395,7 +404,7 @@ let LIVE = liveLoad(), LIVE_H = null, LIVE_ERR = "";
 if (typeof window !== "undefined" && window.__LIVE_TOKEN__) {
   LIVE.on = true; LIVE.tok = window.__LIVE_TOKEN__; LIVE.url = LIVE_URL; liveSave();
 }
-const liveSave = () => { try { localStorage.setItem(LIVE_KEY, JSON.stringify(LIVE)); } catch {} };
+function liveSave() { try { localStorage.setItem(LIVE_KEY, JSON.stringify(LIVE)); } catch {} }
 let LIVE_MSG_AT = 0;
 function liveMsg(text) {
   LIVE_MSG_AT = Date.now();
@@ -630,6 +639,10 @@ const PORT_MAX = 1;
 const PORT_KEY = "ml:portfolio";
 const PORT_DONE_MAX = 30;
 const portFresh = () => ({ open: [], done: [] });
+// Adopted positions are followed, not traded by the board: they keep their own exit
+// rule and never close themselves. They must not eat a portfolio slot, or a single
+// real position you opened by hand would stop the portfolio from ever trading.
+const portSlotCount = () => PORT.open.filter(t => !t.own).length;
 function portLoad() {
   let raw = null;
   try { raw = JSON.parse(localStorage.getItem(PORT_KEY)); } catch {}
@@ -641,8 +654,32 @@ function portLoad() {
 let PORT = portFresh();
 PORT = portLoad();
 let SCOUT = new Map();               // last goal-scout rows, by market name
+function portSaveLocal() { try { localStorage.setItem(PORT_KEY, JSON.stringify(PORT)); } catch {} }
 function portSave() {
-  try { localStorage.setItem(PORT_KEY, JSON.stringify(PORT)); } catch {}
+  portSaveLocal();
+  // Share the portfolio with the server so a visitor's page can follow the bot's trades.
+  try {
+    fetch(LIVE.url + "/state", {
+      method: "POST",
+      headers: Object.assign({ "Content-Type": "application/json" },
+        LIVE.tok ? { "x-signer-token": LIVE.tok } : {}),
+      body: JSON.stringify(PORT)
+    }).catch(() => {});
+  } catch {}
+}
+function statePull() {
+  try {
+    fetch(LIVE.url + "/state")
+      .then(r => r.ok ? r.json() : null)
+      .then(d => {
+        if (d && Array.isArray(d.open)) {
+          PORT.open = d.open.filter(t => t && t.coin && t.entry && (t.own || (t.target && t.stop)));
+          PORT.done = Array.isArray(d.done) ? d.done.slice(0, PORT_DONE_MAX) : [];
+          portSaveLocal();
+          try { portShow(); } catch {}
+        }
+      }).catch(() => {});
+  } catch {}
 }
 // The goal scout keeps its last rows so the Buy/Sell buttons can open one by name.
 function scoutMsg(text) {
@@ -671,7 +708,7 @@ function scoutShow() {
 // has no open trade. The plan is frozen at the fill: target, stop and leverage stay.
 // sidePick lets Buy/Sell pick LONG or SHORT yourself; with no pick it follows the call.
 function portOpen(h, now = Date.now(), sidePick) {
-  if (!h || !h.px || PORT.open.length >= PORT_MAX) return false;
+  if (!h || !h.px || portSlotCount() >= PORT_MAX) return false;
   if (PORT.open.some(t => t.coin === h.name)) return false;
   const picked = sidePick === "LONG" || sidePick === "SHORT";
   const side = picked ? sidePick : h.call === "UP" ? "LONG" : "SHORT";
@@ -692,8 +729,8 @@ function portPick(name, side, now = Date.now()) {
   const h = SCOUT.get(name);
   if (!h) return { ok: false, msg: `${name} is not in the goal scout list now.` };
   if (PORT.open.some(t => t.coin === name)) return { ok: false, msg: `${name} already has an open trade.` };
-  if (PORT.open.length >= PORT_MAX)
-    return { ok: false, msg: `A trade is already open (${PORT.open[0].coin}). It closes at target or stop first.` };
+  if (portSlotCount() >= PORT_MAX)
+    return { ok: false, msg: `A trade is already open (${PORT.open.filter(t => !t.own)[0]?.coin || PORT.open[0].coin}). It closes at target or stop first.` };
   if (!portOpen(h, now, side)) return { ok: false, msg: `Could not open ${name}.` };
   const t = PORT.open[PORT.open.length - 1];
   const msg = `${LIVE.on ? "Real order sent to the signer" : "Paper trade"}: ${t.side} ${t.coin} ` +
@@ -773,8 +810,8 @@ function portShow() {
     `<td class="${d.net >= 0 ? "yes" : "no"}">${money(d.net)}</td></tr>`).join("") ||
     `<tr><td colspan="7">No closed trade yet.</td></tr>`;
   const sum = PORT.done.reduce((a, d) => a + d.net, 0);
-  if (st) st.textContent = `(${PORT.open.length} of ${PORT_MAX} slots used, ` +
-    `${PORT.done.length} closed, ${money(sum)} net)`;
+  if (st) st.textContent = `(${portSlotCount()} of ${PORT_MAX} slots used, ` +
+    `${PORT.open.length} open, ${PORT.done.length} closed, ${money(sum)} net)`;
   if (sl) sl.textContent = PORT_MAX > 1
     ? `${PORT_MAX} trades can run at the same time.`
     : "One trade at a time. Set PORT_MAX to 4 in board.js for one trade plus three extra.";
@@ -1507,6 +1544,7 @@ if (typeof document !== "undefined") {
       const list = byVolume(m.main, SCAN_MAIN).concat(byVolume(m.xyz, SCAN_XYZ));
       const rows = [], pays = [], want = S ? goalOf(S) : GOAL_AUTO;
       for (let i = 0; i < list.length; i += 6) {
+        if (i) await new Promise(r => setTimeout(r, 300));
         const part = await Promise.all(list.slice(i, i + 6).map(async c => {
           try {
             const k = await candles(c.name, 45);
@@ -1527,7 +1565,7 @@ if (typeof document !== "undefined") {
       // Do not re-rank by score: the first market with a call is the default trade.
       // The portfolio takes the best market from the scout while a slot is free, then
       // checks its open trades with fresh prices.
-      if (PORT.open.length < PORT_MAX)
+      if (portSlotCount() < PORT_MAX)
         for (const h of pays) if (portOpen(h)) break;
       await portTick();
       // The goal scout: the markets that pay the goal now, for the same 45 minutes.
@@ -1600,8 +1638,15 @@ if (typeof document !== "undefined") {
   }
   // Keep it running: remember the last coin and start it when the page opens, so you do
   // not press Start on every session. Stop still stops it until the page is opened again.
-  try { const last = localStorage.getItem("ml:lastcoin"); if (last) $("coin").value = last; } catch {}
-  startCoin();
+  // Only the server's own browser (which holds the signer token) runs the bot. A visitor's
+  // page just follows the bot's trades from the server.
+  if (typeof window !== "undefined" && window.__LIVE_TOKEN__) {
+    try { const last = localStorage.getItem("ml:lastcoin"); if (last) $("coin").value = last; } catch {}
+    startCoin();
+  } else {
+    statePull();
+    setInterval(statePull, 5000);
+  }
 }
 if (typeof module !== "undefined") module.exports = { fresh, pretrain, update, trade, auto,
   closePos, openPos, takeProfit, scanRow, byVolume, load, windowRun, measureRuns, RUN, COST, netAll,

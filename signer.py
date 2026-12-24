@@ -18,6 +18,7 @@ import json
 import os
 import sys
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse
 
@@ -53,6 +54,8 @@ ACCOUNT = (os.environ.get("HL_ACCOUNT_ADDRESS") or "").strip()
 KEY = (os.environ.get("HL_API_KEY") or os.environ.get("HL_AGENT_PRIVATE_KEY") or "").strip()
 TOKEN = (os.environ.get("SIGNER_TOKEN") or "").strip()
 MAX_NOTIONAL = float(os.environ.get("LIVE_MAX_NOTIONAL") or 25)
+STATE_DIR = "/data" if os.path.isdir("/data") else HERE
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
 PORT = int(os.environ.get("SIGNER_PORT") or 8787)
 HOST = os.environ.get("SIGNER_HOST") or "127.0.0.1"
 ORIGINS = [o.strip() for o in (os.environ.get("ALLOW_ORIGINS") or "").split(",") if o.strip()]
@@ -162,10 +165,22 @@ def do_order(body):
         sz = round((MIN_NOTIONAL * 1.02) / mid, sd)     # round up to clear the $10 floor
     if sz <= 0:
         raise ValueError(f"{coin} needs a bigger order: {sz} is under one step")
-    with LOCK:
-        EX.update_leverage(lev, coin, is_cross=True)
-        res = EX.market_open(coin, side == "LONG", sz, px=mid, slippage=0.01)
-    ok, text = status_of(res)
+    last_err = None
+    for attempt in range(3):
+        try:
+            with LOCK:
+                EX.update_leverage(lev, coin, is_cross=True)
+                res = EX.market_open(coin, side == "LONG", sz, px=mid, slippage=0.01)
+            ok, text = status_of(res)
+            last_err = None
+            break
+        except Exception as e:
+            last_err = e
+            if "429" not in str(e) or attempt == 2:
+                raise
+            time.sleep(2 + attempt * 2)
+    if last_err is not None:
+        raise last_err
     # Report the real fill, not the price we asked for: the board works out the target and
     # the stop of the real trade from these numbers.
     f = fill_of(res) or {}
@@ -237,6 +252,13 @@ class Handler(BaseHTTPRequestHandler):
                                         "open": positions()})
         if path == "/positions":
             return self.send_json(200, {"ok": True, "network": NET, "open": positions()})
+        if path == "/state":
+            try:
+                with open(STATE_FILE, encoding="utf-8") as f:
+                    data = json.load(f)
+            except Exception:
+                data = {}
+            return self.send_json(200, data if isinstance(data, dict) else {})
         name = STATIC.get(path)
         if not name:
             return self.send_json(404, {"error": "not found"})
@@ -247,9 +269,16 @@ class Handler(BaseHTTPRequestHandler):
             raw = f.read()
         # On the machine itself the signer hands the board its token so Live turns on
         # by itself there. Remote visitors never get the token.
-        if name == "board.html" and self.client_address and self.client_address[0] in ("127.0.0.1", "::1") and TOKEN:
+        remote = (self.client_address[0] if self.client_address else "")
+        loopback = remote in ("127.0.0.1", "::1", "::ffff:127.0.0.1") or remote.endswith("127.0.0.1")
+        if name == "board.html" and loopback and TOKEN:
             inject = ('<script>window.__LIVE_TOKEN__ = ' + json.dumps(TOKEN) + ';</script>').encode()
-            raw = raw.replace(b"</head>", inject + b"</head>", 1)
+            if b"</head>" in raw:
+                raw = raw.replace(b"</head>", inject + b"</head>", 1)
+            elif b"<!doctype html>" in raw:
+                raw = raw.replace(b"<!doctype html>", b"<!doctype html>" + inject, 1)
+            else:
+                raw = inject + raw
         self.send_response(200)
         self.send_header("Content-Type", "text/html" if name.endswith(".html") else "text/javascript")
         self.send_header("Content-Length", str(len(raw)))
@@ -273,6 +302,11 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send_json(200, do_close(body))
             if path == "/close-all":
                 return self.send_json(200, do_close(body, all_=True))
+            if path == "/state":
+                os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
+                with open(STATE_FILE, "w", encoding="utf-8") as f:
+                    json.dump(body, f)
+                return self.send_json(200, {"ok": True})
             return self.send_json(404, {"ok": False, "error": "not found"})
         except Exception as e:
             return self.send_json(200, {"ok": False, "error": f"{type(e).__name__}: {e}"})
