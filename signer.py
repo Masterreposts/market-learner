@@ -84,7 +84,8 @@ def meta_of(coin):
 
 
 def mid_of(coin):
-    mids = INFO.all_mids()
+    dex = coin.split(":")[0] if ":" in coin else ""
+    mids = INFO.all_mids(dex=dex) if dex else INFO.all_mids()
     if coin not in mids:
         raise ValueError(f"no price for {coin}")
     return float(mids[coin])
@@ -94,19 +95,24 @@ def positions():
     """The real positions, with the numbers the board needs to plan a real trade."""
     if not ACCOUNT:
         return []
-    st = INFO.user_state(ACCOUNT) or {}
     out = []
-    for p in st.get("assetPositions", []):
-        pos = p.get("position") or {}
-        szi = float(pos.get("szi") or 0)
-        if abs(szi) <= 0:
-            continue
-        lev = (pos.get("leverage") or {}).get("value") or 1
-        out.append({"coin": pos.get("coin"), "szi": szi,
-                    "entryPx": float(pos.get("entryPx") or 0),
-                    "positionValue": abs(float(pos.get("positionValue") or 0)),
-                    "lev": int(lev),
-                    "upnl": float(pos.get("unrealizedPnl") or 0)})
+    for dex in ("", "xyz"):
+        try:
+            st = INFO.user_state(ACCOUNT, dex=dex) if dex else INFO.user_state(ACCOUNT)
+        except Exception:
+            st = {}
+        st = st or {}
+        for p in st.get("assetPositions", []):
+            pos = p.get("position") or {}
+            szi = float(pos.get("szi") or 0)
+            if abs(szi) <= 0:
+                continue
+            lev = (pos.get("leverage") or {}).get("value") or 1
+            out.append({"coin": pos.get("coin"), "szi": szi,
+                        "entryPx": float(pos.get("entryPx") or 0),
+                        "positionValue": abs(float(pos.get("positionValue") or 0)),
+                        "lev": int(lev),
+                        "upnl": float(pos.get("unrealizedPnl") or 0)})
     return out
 
 

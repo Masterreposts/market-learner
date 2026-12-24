@@ -31,8 +31,8 @@ h3{font-size:15px;margin:18px 0 4px;color:#9aa5bd}
 <input id="coin" value="BTC" size="10">
 <select id="pick"><option value="">pick a market…</option></select>
 <select id="hours"><option value="1">Learn last 1h</option><option value="3" selected>Learn last 3h</option><option value="12">Learn last 12h</option></select>
-<button id="start">Start</button><button id="stop">Stop</button><button id="reset">Forget this coin</button>
-<div id="now">Press Start.</div>
+<button id="stop">Stop</button><button id="reset">Forget this coin</button>
+<div id="now">Starting…</div>
 <canvas id="chart" height="180"></canvas>
 <div><button id="buy" class="buy">Buy</button><button id="sell" class="sell">Sell</button><span id="pos"></span></div>
 <div id="msg"></div>
@@ -61,6 +61,10 @@ h3{font-size:15px;margin:18px 0 4px;color:#9aa5bd}
 <div class="wrap"><table><thead><tr><th>Market</th><th>Side</th><th>Opened</th><th>In</th><th>Now</th><th>Goal</th><th>Target</th><th>Stop</th><th>Move</th><th>Do</th></tr></thead><tbody id="portopen"></tbody></table></div>
 <h3>Closed trades</h3>
 <div class="wrap"><table><thead><tr><th>Closed</th><th>Market</th><th>Side</th><th>In</th><th>Out</th><th>Why</th><th>Net</th></tr></thead><tbody id="portdone"></tbody></table></div>
+<h3>Real trades (followed) <span id="realstate">(none yet)</span></h3>
+<p style="color:#9aa5bd;font-size:13px;margin:0 0 4px">Trades the signer really moved. They follow the market, the rest keep paper trading. Real orders need Live on.</p>
+<div class="wrap"><table><thead><tr><th>Market</th><th>Side</th><th>Opened</th><th>In</th><th>Now</th><th>Goal</th><th>Target</th><th>Stop</th><th>Move</th><th>Net</th></tr></thead><tbody id="realopen"></tbody></table></div>
+<div class="wrap"><table><thead><tr><th>Closed</th><th>Market</th><th>Side</th><th>In</th><th>Out</th><th>Why</th><th>Net</th></tr></thead><tbody id="realdone"></tbody></table></div>
 <h3>Goal scout: markets that pay the goal now <span id="goalscoute">(not scanned yet)</span></h3>
 <p style="color:#9aa5bd;font-size:13px;margin:0 0 4px">Same 45 minutes of candles as the portfolio scan. A market is listed when the plan can pay the goal with the stop under your $2.00 stake and the model has a call for it. Auto uses the biggest goal that pays. Click a name to track it. Press <b>Buy</b> or <b>Sell</b> to open a trade on that market with your $2.00 stake: it closes itself when the target or the stop is reached. Real orders use the signer key and account address in <code>.env.local</code> when Live is on.</p>
 <div id="scoutwallet" class="hint"></div>

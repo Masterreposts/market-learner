@@ -772,6 +772,25 @@ function portShow() {
   if (sl) sl.textContent = PORT_MAX > 1
     ? `${PORT_MAX} trades can run at the same time.`
     : "One trade at a time. Set PORT_MAX to 4 in board.js for one trade plus three extra.";
+  // Real trades (followed): only the ones the signer really moved.
+  const ro = document.getElementById("realopen"), rd = document.getElementById("realdone"), rs = document.getElementById("realstate");
+  if (ro) ro.innerHTML = PORT.open.filter(t => t.real).map(t =>
+    `<tr><td>${t.coin}</td><td>${t.side}</td><td>${new Date(t.openT).toLocaleTimeString()}</td>` +
+    `<td>${pxS(t.entry)}</td><td>${t.now ? pxS(t.now) : "…"}</td>` +
+    `<td>${t.goal ? "$" + t.goal.toFixed(2) : "-"}</td><td>${pxS(t.target)}</td><td>${pxS(t.stop)}</td>` +
+    `<td>${t.moved === undefined || Math.abs(t.moved) < 0.005 ? "0.00%" : sgn(t.moved)}</td>` +
+    `<td class="${(t.moved||0) >= 0 ? "yes" : "no"}">${t.real ? money((t.moved||0)/100*t.real.notional) : "-"}</td></tr>`).join("") ||
+    `<tr><td colspan="10">No real trade open. Turn Live on and a market will open one.</td></tr>`;
+  if (rd) rd.innerHTML = PORT.done.filter(d => d.real).map(d =>
+    `<tr><td>${new Date(d.closeT).toLocaleTimeString()}</td><td>${d.coin}</td><td>${d.side}</td>` +
+    `<td>${pxS(d.entry)}</td><td>${pxS(d.exit)}</td><td>${d.why}</td>` +
+    `<td class="${d.net >= 0 ? "yes" : "no"}">${money(d.net)}</td></tr>`).join("") ||
+    `<tr><td colspan="7">No real trade closed yet.</td></tr>`;
+  if (rs) {
+    const openR = PORT.open.filter(t => t.real).length;
+    const netR = PORT.done.filter(d => d.real).reduce((a, d) => a + d.net, 0);
+    rs.textContent = `(${openR} open, ${PORT.done.filter(d => d.real).length} closed, ${money(netR)} net)`;
+  }
 }
 
 // THE PLAN: your dollar goal, the window that pays it, and the leverage that does it.
@@ -1459,7 +1478,7 @@ if (typeof document !== "undefined") {
       };
       add("Coins", byVolume(m.main, 80));
       add("Stocks and commodities", byVolume(m.xyz, 80));
-      sel.onchange = () => { if (sel.value) { $("coin").value = sel.value; $("start").click(); } };
+      sel.onchange = () => { if (sel.value) { $("coin").value = sel.value; startCoin(); } };
     } catch (e) { $("goalscoute").textContent = "(market list failed: " + e.message + ")"; }
   };
   costHelp();
@@ -1471,7 +1490,7 @@ if (typeof document !== "undefined") {
   const linkCoins = tb => {
     if (!tb) return;
     tb.querySelectorAll("a[data-coin]").forEach(a => { a.onclick = e => {
-      e.preventDefault(); $("coin").value = a.dataset.coin; $("start").click(); }; });
+      e.preventDefault(); $("coin").value = a.dataset.coin; startCoin(); }; });
   };
   const scan = async () => {
     if (scanning) return;
@@ -1533,7 +1552,7 @@ if (typeof document !== "undefined") {
     } finally { scanning = false; }
   };
 
-  $("start").onclick = async () => {
+  async function startCoin() {
     stop(); const me = run, name = coin();
     COIN = name;
     try { localStorage.setItem("ml:lastcoin", name); } catch {}   // so the next session starts it by itself
@@ -1568,11 +1587,16 @@ if (typeof document !== "undefined") {
     clearInterval(portTimer);
     portTimer = setInterval(portTick, 20000);   // check open trades twice a minute
     portShow();
-  };
+    // Market maker always on: read the book for this market without a click.
+    if (!S) return;
+    if (MM.coin !== COIN) MM = mmLoad(COIN);
+    if (!MM.on) { MM.on = true; MM.open = []; mmSave(); }
+    mmShow(); mmTick();
+  }
   // Keep it running: remember the last coin and start it when the page opens, so you do
   // not press Start on every session. Stop still stops it until the page is opened again.
   try { const last = localStorage.getItem("ml:lastcoin"); if (last) $("coin").value = last; } catch {}
-  $("start").click();
+  startCoin();
 }
 if (typeof module !== "undefined") module.exports = { fresh, pretrain, update, trade, auto,
   closePos, openPos, takeProfit, scanRow, byVolume, load, windowRun, measureRuns, RUN, COST, netAll,
