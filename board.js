@@ -476,7 +476,25 @@ async function liveOpen(t) {
   t.realOn = true;
   liveMsg(`Sending a real ${t.coin} ${t.side}...`);
   try {
-    const d = await liveApi("/order", { coin: t.coin, side: t.side, notional: STAKE * t.lev, lev: t.lev });
+    // Reserve margin before opening: size the real order to what is free after the
+    // adopted and other open positions, so it actually fills instead of failing with
+    // "insufficient margin". Adopted positions stay open; only this order shrinks.
+    let notional = STAKE * t.lev;
+    try {
+      const h = await liveApi("/health");
+      const pd = await liveApi("/positions");
+      const acct = +(h.accountValue || 0);
+      const used = (pd.open || []).reduce((a, p) => a + (Math.abs(+p.positionValue || 0) / Math.max(1, +p.lev || 1)), 0);
+      const free = Math.max(0, acct - used - 0.1);
+      const maxN = +(h.maxNotional || (LIVE_H && LIVE_H.maxNotional) || 25);
+      const minN = +(h.minNotional || (LIVE_H && LIVE_H.minNotional) || 10.5);
+      const lev = Math.max(1, +t.lev || 1);
+      notional = Math.min(notional, maxN, free * lev);
+      if (notional < minN) throw new Error(`not enough free margin (free ~$${free.toFixed(2)}, need ~$${(minN / lev).toFixed(2)})`);
+    } catch (e) {
+      if (String(e && e.message || e).includes("not enough free margin")) throw e;
+    }
+    const d = await liveApi("/order", { coin: t.coin, side: t.side, notional, lev: t.lev });
     if (!d.ok) throw new Error(d.now || d.error || "the signer refused it");
     const px = +(d.avgPx || d.px || d.mid), N = +(d.notional || 0), lev = +(d.lev || 1);
     if (!(px > 0) || !(N > 0)) throw new Error("the signer gave no fill price or size");
