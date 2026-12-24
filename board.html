@@ -24,7 +24,7 @@ h3{font-size:15px;margin:18px 0 4px;color:#9aa5bd}
 <div><input id="waddr" placeholder="0x... account address" size="34"><select id="wnet"><option value="mainnet">Mainnet</option><option value="testnet">Testnet</option></select></div>
 <div class="wrap"><table><thead><tr><th>Section</th><th>Start</th><th>Closed</th><th>Net</th><th>Balance</th></tr></thead><tbody id="wledgers"></tbody></table></div>
 <h3>Real orders <span id="livestat">(off, paper only)</span></h3>
-<p class="hint" style="margin:0 0 4px">The page still holds no key. Your API wallet key sits in <code>.env.local</code> next to <code>signer.py</code>, and the signer listens on 127.0.0.1 only. When this is on, each new portfolio trade sends a real market order, and its close sends a real close. The signer holds the leverage at the market's own cap (40X on BTC, not 1000X) and the order at your <code>LIVE_MAX_NOTIONAL</code>. So a real trade is smaller than the paper plan and its goal is further away. Start with a small cap.</p>
+<p class="hint" style="margin:0 0 4px">The page still holds no key. Your API wallet key sits in <code>.env.local</code> next to <code>signer.py</code>, and the signer listens on 127.0.0.1 only. When this is on, each new portfolio trade sends a real market order, and its close sends a real close. The signer also places a reduce-only stop order on Hyperliquid at the trade's stop, so the stop still works if the page freezes. The signer holds the leverage at the market's own cap (40X on BTC, not 1000X) and the order at your <code>LIVE_MAX_NOTIONAL</code>. Start with a small cap.</p>
 <div><label><input id="liveon" type="checkbox"> Send real portfolio orders</label>
 <input id="livetok" placeholder="signer token" size="18" autocomplete="off"><button id="livecheck">Check the signer</button><button id="livecloseall">Close all real trades</button></div>
 <div id="livemsg" class="hint"></div>
@@ -42,7 +42,7 @@ h3{font-size:15px;margin:18px 0 4px;color:#9aa5bd}
 <label>Stop loss <input id="sl" type="number" value="0.8" step="0.01" style="width:64px">%</label><button id="slauto">Stop follows the target ✓</button>
 <div id="goalrow">Profit goal, net above your $2.00 stake:
 <button class="goalbtn" data-g="0">Auto (biggest that works)</button>
-<button class="goalbtn" data-g="0.25">$0.25</button><button class="goalbtn" data-g="0.5">$0.50</button><button class="goalbtn" data-g="1">$1.00</button></div>
+<button class="goalbtn" data-g="0.2">$0.20</button><button class="goalbtn" data-g="0.25">$0.25</button><button class="goalbtn" data-g="0.5">$0.50</button><button class="goalbtn" data-g="1">$1.00</button></div>
 <div><span id="tpshow"></span></div>
 <div><span id="windows"></span></div>
 <div><span id="goal"></span></div>
@@ -55,7 +55,7 @@ h3{font-size:15px;margin:18px 0 4px;color:#9aa5bd}
 <p id="costhelp" style="color:#9aa5bd;font-size:13px;margin:0 0 4px"></p>
 <table><thead><tr><th>Time</th><th>Side</th><th>Price</th><th>Note</th></tr></thead><tbody id="fills"></tbody></table>
 <h3>Portfolio: trades on markets that pay the goal <span id="portstate">(not started)</span></h3>
-<p style="color:#9aa5bd;font-size:13px;margin:0 0 4px">Paper only. The goal scout below finds markets that pay your goal now. This dashboard opens one trade at a time on the best of them, then closes it at the goal (take profit) or at the stop. Each trade uses your $2.00 stake. More trades at the same time later: set PORT_MAX in board.js (1 now, 4 means one trade plus three extra).</p>
+<p style="color:#9aa5bd;font-size:13px;margin:0 0 4px">Paper only. The goal scout below finds markets that pay your goal now. This dashboard opens up to 4 trades at the same time on the best of them, then closes each at the goal (take profit) or at the stop. Each trade uses your $2.00 stake.</p>
 <div><span id="portslots"></span></div>
 <h3>Open trades <span id="portmsg"></span></h3>
 <div class="wrap"><table><thead><tr><th>Market</th><th>Side</th><th>Opened</th><th>In</th><th>Now</th><th>Goal</th><th>Target</th><th>Stop</th><th>Move</th><th>Do</th></tr></thead><tbody id="portopen"></tbody></table></div>
@@ -66,7 +66,7 @@ h3{font-size:15px;margin:18px 0 4px;color:#9aa5bd}
 <div class="wrap"><table><thead><tr><th>Market</th><th>Side</th><th>Opened</th><th>In</th><th>Now</th><th>Goal</th><th>Target</th><th>Stop</th><th>Move</th><th>Net</th></tr></thead><tbody id="realopen"></tbody></table></div>
 <div class="wrap"><table><thead><tr><th>Closed</th><th>Market</th><th>Side</th><th>In</th><th>Out</th><th>Why</th><th>Net</th></tr></thead><tbody id="realdone"></tbody></table></div>
 <h3>Goal scout: markets that pay the goal now <span id="goalscoute">(not scanned yet)</span></h3>
-<p style="color:#9aa5bd;font-size:13px;margin:0 0 4px">Same 45 minutes of candles as the portfolio scan. A market is listed when the plan can pay the goal with the stop under your $2.00 stake and the model has a call for it. Auto uses the biggest goal that pays. Click a name to track it. Press <b>Buy</b> or <b>Sell</b> to open a trade on that market with your $2.00 stake: it closes itself when the target or the stop is reached. Real orders use the signer key and account address in <code>.env.local</code> when Live is on.</p>
+<p style="color:#9aa5bd;font-size:13px;margin:0 0 4px">Same 45 minutes of candles as the portfolio scan. A market is listed when the plan can pay the goal with the stop under your $2.00 stake and the model has a call for it. Auto uses the biggest goal that pays. When no market pays the pinned goal, the move scout scans for the best reachable moves and adjusts the goal to the nearest move (marked with *). Click a name to track it. Press <b>Buy</b> or <b>Sell</b> to open a trade on that market with your $2.00 stake: it closes itself when the target or the stop is reached. Real orders use the signer key and account address in <code>.env.local</code> when Live is on.</p>
 <div id="scoutwallet" class="hint"></div>
 <div id="scoutmsg" class="hint"></div>
 <div class="wrap"><table><thead><tr><th>Market</th><th>Call</th><th>Score</th><th>Goal</th><th>Window</th><th>Leverage</th><th>Target</th><th>Do</th></tr></thead><tbody id="goalscout"></tbody></table></div>

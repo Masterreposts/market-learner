@@ -10,7 +10,11 @@ Run:
 Endpoints (all but /health need the header x-signer-token):
     GET  /health          what the signer sees: network, account, caps, position count
     GET  /board.html      the board itself, so page and orders share one origin
-    POST /order           {"coin","side":"LONG"|"SHORT","notional","lev"?} market order
+    POST /order           {"coin","side":"LONG"|"SHORT","notional","lev"?,"stopPct"?} market
+                          order (isolated) plus a reduce-only stop order on the exchange
+    POST /stop            {"coin","stopPx"|"stopPct"?} cancel old stops and place a
+                          reduce-only stop order for the open position
+    POST /cancel          {"coin"} cancel the resting orders for that market
     POST /close           {"coin"} close that market's position at the market
     POST /close-all       close every open position at the market
 """
@@ -120,6 +124,62 @@ def positions():
     return out
 
 
+def round_px(px, m):
+    """Round a price to the exchange grid: 5 significant figures, at most 6 - szDecimals."""
+    szd = int((m or {}).get("szDecimals") or 0)
+    return round(float(f"{float(px):.5g}"), max(0, 6 - szd))
+
+
+def open_orders_for(coin):
+    """Resting orders for one market on the account."""
+    if not ACCOUNT:
+        return []
+    dex = coin.split(":")[0] if ":" in coin else ""
+    try:
+        rows = INFO.open_orders(ACCOUNT, dex=dex) if dex else INFO.open_orders(ACCOUNT)
+    except Exception:
+        return []
+    return [o for o in (rows or []) if o.get("coin") == coin]
+
+
+def cancel_coin_orders(coin):
+    """Cancel resting orders for coin, so an old stop cannot sit next to a new one.
+    Caller holds LOCK."""
+    n = 0
+    for o in open_orders_for(coin):
+        try:
+            EX.cancel(coin, int(o["oid"]))
+            n += 1
+        except Exception:
+            pass
+    return n
+
+
+def place_stop(coin, is_long, sz, stop_px, m):
+    """Place a reduce-only stop-market trigger order. Caller holds LOCK."""
+    trigger = round_px(stop_px, m)
+    slip = 0.02
+    limit = round_px(trigger * (1 - slip if is_long else 1 + slip), m)
+    res = EX.order(coin, not is_long, float(sz), limit,
+                   {"trigger": {"triggerPx": trigger, "isMarket": True, "tpsl": "sl"}},
+                   reduce_only=True)
+    return res, trigger
+
+
+def resting_oid(res):
+    """The oid of a resting trigger order, or (None, error text)."""
+    try:
+        st = res["response"]["data"]["statuses"][0]
+    except Exception:
+        return None, json.dumps(res)[:300]
+    if "error" in st:
+        return None, st["error"]
+    r = st.get("resting") or st.get("filled")
+    if r:
+        return r.get("oid"), "resting"
+    return None, json.dumps(res)[:300]
+
+
 def fill_of(res):
     """The fill part of an order response, or None."""
     try:
@@ -153,6 +213,7 @@ def do_order(body):
         raise ValueError(f"unknown market {coin}")
     cap = int(m.get("maxLeverage") or 10)
     lev = max(1, min(cap, int(body.get("lev") or 10)))
+    stop_pct = float(body.get("stopPct") or 0)
     mid = mid_of(coin)
     notional = float(body.get("notional") or 0)
     if notional <= 0:
@@ -169,7 +230,7 @@ def do_order(body):
     for attempt in range(3):
         try:
             with LOCK:
-                EX.update_leverage(lev, coin, is_cross=True)
+                EX.update_leverage(lev, coin, is_cross=False)   # isolated margin at lev
                 res = EX.market_open(coin, side == "LONG", sz, px=mid, slippage=0.01)
             ok, text = status_of(res)
             last_err = None
@@ -186,8 +247,25 @@ def do_order(body):
     f = fill_of(res) or {}
     avg = float(f.get("avgPx") or mid)
     filled = float(f.get("totalSz") or sz)
+    # Place the stop on the exchange at the real fill price. Then the stop works even if
+    # the page freezes right after the order.
+    stop_px = stop_oid = stop_err = None
+    if stop_pct > 0 and filled > 0:
+        want_stop = avg * (1 - stop_pct / 100) if side == "LONG" else avg * (1 + stop_pct / 100)
+        try:
+            with LOCK:
+                cancel_coin_orders(coin)
+                sres, trigger = place_stop(coin, side == "LONG", filled, want_stop, m)
+            oid, stext = resting_oid(sres)
+            if oid is not None:
+                stop_px, stop_oid = trigger, oid
+            else:
+                stop_err = stext
+        except Exception as e:
+            stop_err = f"{type(e).__name__}: {e}"
     return {"ok": ok, "coin": coin, "side": side, "now": text, "mid": mid, "sz": filled,
             "avgPx": avg, "notional": round(filled * avg, 2), "lev": lev,
+            "stop": stop_px, "stopOid": stop_oid, "stopErr": stop_err,
             "capped": lev < int(body.get("lev") or lev) or want > MAX_NOTIONAL}
 
 
@@ -206,9 +284,46 @@ def do_close(body, all_=False):
             todo = [(coin, szi[0])]
         for c, szi in todo:
             res = EX.market_close(c, sz=abs(szi), slippage=0.01)
+            cancel_coin_orders(c)    # a filled close leaves the stop order behind
             ok, text = status_of(res)
             out.append({"coin": c, "ok": ok, "now": text})
     return {"ok": all(o["ok"] for o in out), "closed": out}
+
+
+def do_stop(body):
+    coin = str(body.get("coin") or "").strip()
+    if not coin:
+        raise ValueError("coin is missing")
+    m = meta_of(coin)
+    if not m:
+        raise ValueError(f"unknown market {coin}")
+    szi = next((p["szi"] for p in positions() if p["coin"] == coin), 0.0)
+    if abs(szi) <= 0:
+        raise ValueError(f"no open position on {coin}")
+    is_long = szi > 0
+    if body.get("stopPx"):
+        stop_px = float(body["stopPx"])
+    elif body.get("stopPct"):
+        mid = mid_of(coin)
+        pct = float(body["stopPct"])
+        stop_px = mid * (1 - pct / 100) if is_long else mid * (1 + pct / 100)
+    else:
+        raise ValueError("stopPx or stopPct is missing")
+    with LOCK:
+        cancel_coin_orders(coin)
+        res, trigger = place_stop(coin, is_long, abs(szi), stop_px, m)
+    oid, text = resting_oid(res)
+    return {"ok": oid is not None, "coin": coin, "stop": trigger, "oid": oid,
+            "sz": abs(szi), "now": text}
+
+
+def do_cancel(body):
+    coin = str(body.get("coin") or "").strip()
+    if not coin:
+        raise ValueError("coin is missing")
+    with LOCK:
+        n = cancel_coin_orders(coin)
+    return {"ok": True, "coin": coin, "canceled": n}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -312,6 +427,10 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/order":
                 return self.send_json(200, do_order(body))
+            if path == "/stop":
+                return self.send_json(200, do_stop(body))
+            if path == "/cancel":
+                return self.send_json(200, do_cancel(body))
             if path == "/close":
                 return self.send_json(200, do_close(body))
             if path == "/close-all":

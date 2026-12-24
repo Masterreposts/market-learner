@@ -31,16 +31,16 @@ function learn(w, x, up) {           // nudge weights toward what really happene
 // goal = the net dollars you want above the stake ($0.50 to $2.50).
 // The stake is a constant here: $2. Leverage is not a setting: the model picks it.
 const STAKE = 2;
-const GOALS = [0.25, 0.5, 1];              // net dollars above the stake
+const GOALS = [0.2, 0.25, 0.5, 1];         // net dollars above the stake (default $0.20)
 // The default goal is Auto: the model uses the biggest goal that works now, so the board
 // does not sit idle behind a goal that the stop-loss limit makes unreachable.
 const GOAL_AUTO = 0;
-const LEV_MIN = 1, LEV_MAX = 1000;           // the leverage range the plan may pick
-const CFG = { thr: 60, sl: 0.8, slAuto: true, goal: 0.25 };
-// The default stop loss follows the target: 1.5 times the target price move. So one
-// loss costs 1.5 wins, not 16, which is what a fixed 0.80% stop does against a 0.05%
-// target. The stop box keeps your own value once you change it.
-const SL_RATIO = 1.5;
+const MY_LEV_CAP = 10, MAX_NOTIONAL = 25, SLIP = 0.02;   // our own leverage and size caps
+const CFG = { thr: 60, sl: 0.8, slAuto: true, goal: 0.2 };
+// The default stop loss follows the target: 1 times the target price move (same as the
+// target). One loss costs about one win. The stop box keeps your own value once you
+// change it.
+const SL_RATIO = 1;
 // The auto target sits a little under the normal move of the picked window, so the hunt
 // rule passes with a margin instead of on an exact-equal check.
 const AUTO_MARGIN = 0.8;
@@ -125,11 +125,18 @@ async function markets() {
     if (!res.ok) throw new Error("market list HTTP " + res.status);
     const [meta, ctxs] = await res.json();
     meta.universe.forEach((a, i) => {
-      (dex ? out.xyz : out.main).push({ name: a.name, vol: +(ctxs[i] && ctxs[i].dayNtlVlm) || 0 });
+      (dex ? out.xyz : out.main).push({ name: a.name, vol: +(ctxs[i] && ctxs[i].dayNtlVlm) || 0,
+        maxLev: Math.max(1, +(a.maxLeverage || MY_LEV_CAP)) });
     });
   }
   MARKETS = out;
   return out;
+}
+// The market's own leverage limit from Hyperliquid, or our cap if it is not loaded yet.
+function maxLevOf(coin) {
+  if (MARKETS) for (const list of [MARKETS.main, MARKETS.xyz])
+    for (const m of list || []) if (m.name === coin) return Math.max(1, +m.maxLev || MY_LEV_CAP);
+  return MY_LEV_CAP;
 }
 const byVolume = (list, n) => list.slice().sort((a, b) => b.vol - a.vol).slice(0, n);
 
@@ -194,77 +201,109 @@ function measureRuns(state) {
 // How far this market moves in your favour in the typical case: the median of the best
 // excursion of every window of `minutes` minutes in recent candles, in percent. The
 // board uses it to skip trades whose target is bigger than the market can give.
-function typicalRun(k, minutes = 5) {
+function typicalRun(k, minutes = 5, side) {
   const n = Math.max(1, Math.round(minutes));
   if (!k || k.length < 31) return null;
   const w = k.slice(-Math.max(60, n * 4)), runs = [];
   for (let i = 0; i + n < w.length; i++) {
-    let up = -Infinity, dn = Infinity;
-    for (let j = i; j <= i + n; j++) {
-      up = Math.max(up, +w[j].h); dn = Math.min(dn, +w[j].l);
-    }
     const c = +w[i].c;
-    runs.push(Math.max(up / c - 1, 1 - dn / c) * 100);
+    let best = 0;
+    for (let j = i + 1; j <= i + n; j++) {
+      const move = side === "LONG" ? +w[j].h / c - 1
+        : side === "SHORT" ? 1 - +w[j].l / c
+        : Math.max(+w[j].h / c - 1, 1 - +w[j].l / c);
+      best = Math.max(best, move * 100);
+    }
+    runs.push(best);
   }
   runs.sort((a, b) => a - b);
   return runs.length ? runs[Math.floor(runs.length / 2)] : null;
 }
-const normalMove = state => typicalRun(CH, winMin(state));   // for the picked window
+const normalMove = (state, side) => typicalRun(CH, winMin(state), side);   // for the picked window
 
-// A stop that costs more than the stake is not a risk you can take, so the plan caps the
-// leverage. The stop is SL_RATIO times the target, so:
-//   stake x lev x stop / 100 <= stake  ->  lev <= (stake / SL_RATIO - goal) x 100 / (stake x plan cost)
-// A bigger leverage would put the stop loss above the stake. LEV_MAX holds the top at
-// 1000X, so a small goal cannot run past it.
-function levCap(goal) {
-  const room = STAKE / SL_RATIO - (goal || 0);
-  const cap = room <= 0 ? LEV_MIN
-    : Math.max(LEV_MIN, Math.min(LEV_MAX, Math.floor(room * 100 / (STAKE * PLAN))));
-  // The stop is rounded to 3 decimals, so check the rounded stop and step down if the
-  // rounded value costs more than the stake.
-  const risk = lev => {
-    const stop = Math.round(SL_RATIO * (goal * 100 / (STAKE * lev) + PLAN) * 1000) / 1000;
-    return STAKE * lev * stop / 100;
-  };
-  let out = cap;
-  while (out > LEV_MIN && risk(out) > STAKE) out--;
-  return out;
+// Set the size first, then check if the goal is reachable. Leverage is capped at
+// MY_LEV_CAP, the position at MAX_NOTIONAL, and maxLev is the market's own limit from
+// Hyperliquid. The round trip pays the taker cost plus SLIP, because entry and close
+// are market orders. The stop is SL_RATIO times the target; it must stay inside half
+// the liquidation distance, and its loss must stay under half the stake.
+function sizeTrade(goal, side, w, k, maxLev) {
+  if (!(goal > 0 && maxLev > 0)) return null;
+  const lev = Math.floor(Math.min(maxLev, MY_LEV_CAP));
+  const size = Math.min(STAKE * lev, MAX_NOTIONAL);
+  const cost = COST.taker + SLIP;
+  const pct = goal * 100 / size + cost;
+  const stopPct = SL_RATIO * pct;
+  const liqPct = 100 / lev - 50 / maxLev;   // approximate, isolated margin
+  const loss = size * (stopPct + cost) / 100;
+  const reach = typicalRun(k, w, side);
+  const ok = reach !== null && pct <= AUTO_MARGIN * reach
+          && stopPct <= 0.5 * liqPct && loss <= STAKE / 2;
+  return { ok, lev, N: size, pct, stopPct, loss, reach };
 }
-
-// ONE rule for a goal in one window: the target, its net, the leverage it needs, and
-// whether it fits under the stop-loss limit. plan() and the auto goal both use it, so
-// the fit rule is written once.
-function goalRow(goal, w, k = CH) {
-  const cap = levCap(goal), floor = PLAN * AUTO_COST_HEADROOM;
-  const reach = typicalRun(k, w);
-  const pct = reach === null ? null : Math.max(reach * AUTO_MARGIN, floor);
-  const net = pct === null ? null : pct - PLAN;
-  const lev = net && net > 0 ? Math.ceil(goal * 100 / (STAKE * net)) : null;
-  return { w, reach, pct, net, lev, ok: lev !== null && lev >= LEV_MIN && lev <= cap };
+// The side a trade will take: the side you picked, or the side of the model's call.
+function planSide(state, side, k = CH) {
+  if (side === "LONG" || side === "SHORT") return side;
+  const q = k && k.length >= 31 ? callOf(state, k) : null;
+  const call = q && q.call ? q.call : (latestCall() || {}).call;
+  return call === "DOWN" ? "SHORT" : "LONG";
 }
-// The goal the plan uses: yours, or for auto the biggest goal that works now. A concrete
-// goal does not come back here, so plan() can answer "does this goal fit?" by itself.
-function planGoal(state, k = CH) {
+// The goal the plan uses: yours, or for auto the biggest goal that works now.
+function planGoal(state, k = CH, side, maxLev) {
   const want = goalOf(state);
   if (want) return want;
-  const ok = GOALS.slice().sort((a, b) => b - a).find(g => plan(state, g, k).fit);
-  return ok !== undefined ? ok : GOALS[0];
+  const sd = planSide(state, side, k);
+  const ok = GOALS.slice().sort((a, b) => b - a).find(g => plan(state, g, k, sd, maxLev).fit);
+  if (ok !== undefined) return ok;
+  const mv = moveFit(COIN, k, maxLev, sd);
+  return mv ? mv.goal : GOALS[0];
 }
 
 // What a market pays for one goal now, or null. Pure, so the goal scout can ask about
-// any market without touching the board.
-function goalFit(name, k, goal) {
-  const fit = WINDOWS.map(w => goalRow(goal, w, k)).filter(r => r.ok)
-    .sort((a, b) => a.lev - b.lev || a.w - b.w)[0];
+// any market without touching the board. The side must be the call's side.
+function goalFit(name, k, goal, maxLev, side) {
+  const sd = side === "SHORT" ? "SHORT" : "LONG";
+  const fit = WINDOWS.map(w =>
+    Object.assign({ w }, sizeTrade(goal, sd, w, k, maxLev || maxLevOf(name) || MY_LEV_CAP)))
+    .filter(r => r.ok)
+    .sort((a, b) => b.reach - a.reach || a.w - b.w)[0];
   if (!fit) return null;
-  const pct = goal * 100 / (STAKE * fit.lev) + PLAN;
-  return { name, goal, w: fit.w, lev: fit.lev, pct, net: pct - PLAN };
+  return { name, goal, side: sd, w: fit.w, lev: fit.lev, N: fit.N, pct: fit.pct,
+    stopPct: fit.stopPct, loss: fit.loss, reach: fit.reach };
 }
-// The best goal a market pays now: your pinned goal, or the biggest that works.
-function marketGoal(name, k, want) {
-  if (want) return goalFit(name, k, want);
+// Move scout: the best reachable move for a market. It takes the window with the
+// biggest normal move that passes the risk rules and sets the target at AUTO_MARGIN of
+// that move. The goal is the net dollars that move pays after the round-trip cost. Used
+// when no fixed goal is reachable, so the board adjusts to the nearest move.
+function moveFit(name, k, maxLev, side) {
+  const sd = side === "SHORT" ? "SHORT" : "LONG";
+  const ml = maxLev || maxLevOf(name) || MY_LEV_CAP;
+  const lev = Math.floor(Math.min(ml, MY_LEV_CAP));
+  const size = Math.min(STAKE * lev, MAX_NOTIONAL);
+  const cost = COST.taker + SLIP;
+  const liqPct = 100 / lev - 50 / ml;
+  const best = WINDOWS.map(w => {
+    const reach = typicalRun(k, w, sd);
+    if (reach === null) return null;
+    const pct = AUTO_MARGIN * reach;
+    const stopPct = SL_RATIO * pct;
+    const loss = size * (stopPct + cost) / 100;
+    const ok = pct > AUTO_COST_HEADROOM * cost
+      && stopPct <= 0.5 * liqPct && loss <= STAKE / 2;
+    return { w, reach, pct, stopPct, loss, ok };
+  }).filter(r => r && r.ok).sort((a, b) => b.reach - a.reach || a.w - b.w)[0];
+  if (!best) return null;
+  return { name, goal: (best.pct - cost) * size / 100, side: sd, w: best.w, lev,
+    N: size, pct: best.pct, stopPct: best.stopPct, loss: best.loss, reach: best.reach,
+    move: true };
+}
+// The best goal a market pays now: your pinned goal, or the biggest that works. When
+// no fixed goal works, Auto uses the move scout's nearest reachable move.
+function marketGoal(name, k, want, maxLev, side) {
+  const sd = side === "SHORT" ? "SHORT" : "LONG";
+  if (want) return goalFit(name, k, want, maxLev, sd);
   return GOALS.slice().sort((a, b) => b - a)
-    .map(g => goalFit(name, k, g)).filter(Boolean)[0] || null;
+    .map(g => goalFit(name, k, g, maxLev, sd)).filter(Boolean)[0]
+    || moveFit(name, k, maxLev, sd);
 }
 // The model's call on another market, with the weights the board learned. The same rule
 // as update(): UP above 55%, DOWN below 45%, else no call.
@@ -393,11 +432,12 @@ function walletShow() {
 const LIVE_KEY = "ml:live";
 const LIVE_URL = (typeof location !== "undefined" && location.hostname && location.hostname !== "127.0.0.1" && location.hostname !== "localhost")
   ? location.origin : "http://127.0.0.1:8787";
-const liveFresh = () => ({ on: false, tok: "", url: LIVE_URL });
+const liveFresh = () => ({ on: false, tok: "", url: LIVE_URL, warned: {} });
 function liveLoad() {
   const o = jsonIn(LIVE_KEY, liveFresh);
   return { on: !!o.on, tok: String(o.tok || ""),
-    url: /^http:\/\/127\.0\.0\.1:\d+$/.test(o.url || "") ? o.url : LIVE_URL };
+    url: /^http:\/\/127\.0\.0\.1:\d+$/.test(o.url || "") ? o.url : LIVE_URL,
+    warned: o.warned && typeof o.warned === "object" ? o.warned : {} };
 }
 let LIVE = liveLoad(), LIVE_H = null, LIVE_ERR = "";
 // On the server copy the signer injects the token, so Live turns on by itself there.
@@ -411,6 +451,13 @@ function liveMsg(text) {
   if (typeof document === "undefined") return;
   const m = document.getElementById("livemsg");
   if (m) m.textContent = text;
+}
+// Pause live (real) trading: flip the switch off, save it, and say why. Used when a
+// trade is missing the price, target or stop it needs, so we never treat it as won.
+function pauseLive(reason) {
+  const wasOn = LIVE.on;
+  if (wasOn) { LIVE.on = false; liveSave(); liveMsg(reason ? ("Live paused: " + reason) : "Live paused."); }
+  liveShow();
 }
 // One call to the signer. It answers even when it refuses the order, with ok: false.
 async function liveApi(path, body, ms = 15000) {
@@ -456,61 +503,66 @@ function liveShow() {
     `position${LIVE_H.open.length === 1 ? "" : "s"})`;
   scoutShow();
 }
-// The target and the stop of a real trade, from the real dollars of exposure and the real
-// leverage. The goal stays the goal, and the round trip is the taker cost, because the
-// entry and the close are both market orders.
-function realLevels(t, px, N, lev, goal = t.goal) {
-  const pct = goal * 100 / N + COST.taker;
-  const ratio = t.pct > 0 ? t.stopPct / t.pct : SL_RATIO;
-  const stopPct = Math.min(ratio * pct, 100 / lev, STAKE * 100 / N);   // a stop stops at the margin
-  const up = t.side === "LONG";
+// The target and the stop of a trade at a fill price: apply the planned pct and stopPct
+// to that price. Do not recalculate them from a new size or cost.
+function levelsAt(t, px) {
+  const pct = t.pct, stopPct = t.stopPct, up = t.side === "LONG";
   return { entry: px, pct, stopPct,
     target: px * (up ? 1 + pct / 100 : 1 - pct / 100),
     stop: px * (up ? 1 - stopPct / 100 : 1 + stopPct / 100) };
 }
-// A real market order for a trade that just opened. The signer may fill another size and
-// another leverage (it holds both under its caps), so the trade takes its own target and
-// stop from the real fill. Same dollar goal, one trade: the paper plan is replaced.
+// A real market order for a trade that just opened. The plan set the size first, so the
+// order asks for that same size and leverage. The target and the stop use the planned
+// pct and stopPct on the real fill price, without recalculating them.
 async function liveOpen(t) {
   if (!LIVE.on || !t) return;
   t.realOn = true;
   liveMsg(`Sending a real ${t.coin} ${t.side}...`);
   try {
-    // Reserve margin before opening: size the real order to what is free after the
-    // adopted and other open positions, so it actually fills instead of failing with
-    // "insufficient margin". Adopted positions stay open; only this order shrinks.
-    let notional = STAKE * t.lev;
+    // Check the free margin for the planned size. Do not shrink the order: a smaller
+    // size cannot pay the goal the plan checked.
+    const notional = +(t.N || STAKE * t.lev);
+    let orderLev = Math.max(1, +t.lev || 1);
     try {
       const h = await liveApi("/health");
       const pd = await liveApi("/positions");
       const acct = +(h.accountValue || 0);
       const used = (pd.open || []).reduce((a, p) => a + (Math.abs(+p.positionValue || 0) / Math.max(1, +p.lev || 1)), 0);
       const free = Math.max(0, acct - used - 0.1);
-      const maxN = +(h.maxNotional || (LIVE_H && LIVE_H.maxNotional) || 25);
+      const maxN = +(h.maxNotional || (LIVE_H && LIVE_H.maxNotional) || MAX_NOTIONAL);
       const minN = +(h.minNotional || (LIVE_H && LIVE_H.minNotional) || 10.5);
-      let clampedLev = Math.max(1, +t.lev || 1);
       try {
         const meta = await liveApi("/meta?coin=" + encodeURIComponent(t.coin));
-        if (meta && meta.maxLeverage) clampedLev = Math.min(clampedLev, +meta.maxLeverage);
-      } catch (e) {}
-      clampedLev = Math.max(1, clampedLev);
-      notional = Math.min(notional, maxN, free * clampedLev);
-      if (notional < minN) throw new Error(`not enough free margin (free ~$${free.toFixed(2)}, need ~$${(minN / clampedLev).toFixed(2)} at ${clampedLev}X)`);
+        if (meta && meta.maxLeverage) orderLev = Math.min(orderLev, +meta.maxLeverage);
+      } catch (e) { /* meta is optional; the signer checks the cap again */ }
+      if (notional > maxN)
+        throw new Error(`the order is $${notional.toFixed(2)}, above the signer cap of $${maxN.toFixed(2)}`);
+      if (notional < minN)
+        throw new Error(`$${notional.toFixed(2)} is under the $${minN.toFixed(2)} minimum order`);
+      if (notional > free * orderLev)
+        throw new Error(`not enough free margin (free ~$${free.toFixed(2)}, need ~$${(notional / orderLev).toFixed(2)} at ${orderLev}X)`);
     } catch (e) {
-      if (String(e && e.message || e).includes("not enough free margin")) throw e;
-      // Other failures (health/positions/meta) fall through with the default notional.
+      const m = String(e && e.message || e);
+      if (m.includes("not enough free margin") || m.includes("above the signer cap") ||
+          m.includes("minimum order")) throw e;
+      // A health/positions/meta failure still tries the order; the signer has its own caps.
     }
-    const d = await liveApi("/order", { coin: t.coin, side: t.side, notional, lev: t.lev });
+    const d = await liveApi("/order", { coin: t.coin, side: t.side, notional, lev: orderLev,
+      stopPct: t.stopPct });
     if (!d.ok) throw new Error(d.now || d.error || "the signer refused it");
-    const px = +(d.avgPx || d.px || d.mid), N = +(d.notional || 0), lev = +(d.lev || 1);
+    const px = +(d.avgPx || d.px || d.mid), N = +(d.notional || 0), gotLev = +(d.lev || orderLev || 1);
     if (!(px > 0) || !(N > 0)) throw new Error("the signer gave no fill price or size");
-    const lv = realLevels(t, px, N, lev), pct = lv.pct, stopPct = lv.stopPct;
-    t.real = { sz: d.sz, notional: N, lev, px, at: Date.now() };
-    Object.assign(t, lv);
+    t.real = { sz: d.sz, notional: N, lev: gotLev, px, at: Date.now() };
+    Object.assign(t, levelsAt(t, px));
+    if (d.stop) t.stop = +d.stop;
+    t.stopSet = !!(d.stop || d.stopOid);
     t.realOn = false; portSave(); portShow();
-    liveMsg(`Real ${t.coin} ${t.side}: ${d.now} ($${N.toFixed(2)} at ${lev}X` +
-      (d.capped ? ", held by the caps" : "") + `). Goal $${t.goal.toFixed(2)} needs ` +
-      `${pct.toFixed(2)}%; stop ${p3(stopPct)}% risks -$${(N * stopPct / 100).toFixed(2)}.`);
+    const stopNote = t.stopSet ? ", stop on exchange" :
+      (d.stopErr ? `, stop FAILED: ${d.stopErr}` : ", stop pending");
+    liveMsg(`Real ${t.coin} ${t.side}: ${d.now} ($${N.toFixed(2)} at ${gotLev}X` +
+      (d.capped ? ", held by the caps" : "") + `). Target ${p3(t.pct)}% ` +
+      `(${pxS(t.target)}), stop ${p3(t.stopPct)}% (${pxS(t.stop)}), ` +
+      `risk ${money(-N * t.stopPct / 100)}${stopNote}.`);
   } catch (e) {
     t.realOn = false; t.realErr = e.message; portSave();
     liveMsg(`Real order failed on ${t.coin}: ${e.message}`);
@@ -519,18 +571,35 @@ async function liveOpen(t) {
 }
 // Close the real position of a paper trade that just closed.
 async function liveClose(t) {
-  if (!LIVE.on || !t || !t.real) return;
+  if (!t || !t.real) return;     // pausing stops new orders, not exits
   liveMsg(`Closing the real ${t.coin}...`);
   try {
     const d = await liveApi("/close", { coin: t.coin });
     if (!d.ok) throw new Error((d.closed && d.closed[0] && d.closed[0].now) || d.error || "refused");
-    t.realClosed = true; portSave();
+    t.realClosed = true; t.stopSet = false; t.stopErr = ""; portSave();
     liveMsg(`Real ${t.coin} closed: ${d.closed[0] ? d.closed[0].now : "done"}.`);
   } catch (e) {
     t.realErr = e.message; portSave();
     liveMsg(`Real close failed on ${t.coin}: ${e.message}. Close it on Hyperliquid.`);
   }
   liveShow();
+}
+// Put the stop order on the exchange for a board trade. /order places it at the fill,
+// but a failed stop, a reload or a size change gets it here again. Own and adopted
+// trades never get a board stop.
+async function ensureStop(t) {
+  if (!t || !t.real || t.own || (t.real && t.real.adopted)) return false;
+  if (!(t.stop > 0) || t.stopSet) return !!t.stopSet;
+  try {
+    const d = await liveApi("/stop", { coin: t.coin, stopPx: t.stop });
+    if (!d.ok) throw new Error(d.now || d.error || "refused");
+    if (d.stop) t.stop = +d.stop;
+    t.stopSet = true; t.stopErr = ""; portSave();
+    return true;
+  } catch (e) {
+    t.stopErr = e.message;
+    return false;
+  }
 }
 // A ready board trade for a real position the board does not know: a lost order reply, a
 // page reload, or an order you placed yourself. The entry price comes from the exchange.
@@ -577,6 +646,10 @@ async function liveSync() {
       const p = pos.get(t.coin);
       if (!p) {
         if (liveSkip(t.coin)) continue;
+        if (t.stopSet || t.stop > 0) {
+          try { await liveApi("/cancel", { coin: t.coin }); } catch (e) {}
+        }
+        t.stopSet = false;
         portClose(t, t.now || t.entry, "no real position: closed outside the board");
         liveSkipSet(t.coin);
         notes.push(`${t.coin}: the real position was gone, so the board closed the trade`);
@@ -597,22 +670,29 @@ async function liveSync() {
         continue;
       }
       // The exchange is the truth about size. Your own trade keeps its own exit rule, so
-      // only its size follows; a trade the board opened gets its target and stop reworked.
+      // only its size follows. A board trade also places its stop again for the new size.
       if (N > 0 && Math.abs(N - t.real.notional) > Math.max(0.5, 0.02 * t.real.notional)) {
         const lev = Math.max(1, +p.lev || t.real.lev);
         t.real.notional = N; t.real.lev = lev; t.real.sz = Math.abs(+p.szi);
-        if (!t.own) Object.assign(t, realLevels(t, +p.entryPx || t.entry, N, lev, t.goal || 0.25));
+        t.stopSet = false;        // the old stop has the old size
         portSave(); portShow();
         notes.push(`${t.coin}: the real size is $${N.toFixed(2)}, so the board took it`);
       }
+      // A board trade must have its stop on the exchange. Place it if the open request
+      // could not, or after the size changed.
+      if (t.stop > 0 && !t.stopSet && await ensureStop(t))
+        notes.push(`${t.coin}: stop order placed at ${pxS(t.stop)}`);
       pos.delete(t.coin);
     }
     // 2. Every real position must have a board trade. Adopt it, or close it.
     for (const [coin, p] of pos) {
       if (liveSkip(coin)) continue;
-      if (SKIP_COINS.has(coin)) {       // do not adopt BTC/ETH; close them so margin stays free
-        try { await liveApi("/close", { coin }); liveSkipSet(coin);
-          notes.push(`${coin}: closed (not adopted)`); } catch (e) { notes.push(`${coin}: could not be closed (${e.message})`); }
+      if (SKIP_COINS.has(coin)) {       // BTC/ETH are yours: warn, never adopt or close
+        LIVE.warned = LIVE.warned || {};
+        if (!LIVE.warned[coin]) {
+          LIVE.warned[coin] = true; liveSave();
+          notes.push(`${coin}: the board does not adopt or close this market; manage it yourself`);
+        }
         continue;
       }
       const t = portAdopt(p);
@@ -637,7 +717,8 @@ async function liveSync() {
 // board sends the close only when you press the button.
 async function closeOwn(coin) {
   const t = PORT.open.find(x => x.coin === coin && x.real && x.real.adopted);
-  if (!t) return null;
+  if (!t || CLOSING.has(coin)) return null;
+  CLOSING.add(coin);
   liveMsg(`Closing the real ${coin}...`);
   try {
     const d = await liveApi("/close", { coin });
@@ -650,7 +731,7 @@ async function closeOwn(coin) {
   } catch (e) {
     liveMsg(`Close failed on ${coin}: ${e.message}. Close it on Hyperliquid.`);
     return false;
-  }
+  } finally { CLOSING.delete(coin); }
 }
 
 async function liveCloseAll() {
@@ -681,17 +762,40 @@ function portNormalize(t) {
   }
   return (t.own || (t.target && t.stop)) ? t : null;
 }
-// Adopted positions are followed, not traded by the board: they now carry their own
-// $0.25 target and stop and auto-close, but they still take no portfolio slot. A slot is
-// used by a trade the board opened (paper or real). Adopted trades, old or new, never
-// count, or one real position you entered by hand would stop the portfolio trading.
+// Adopted positions are yours, not the board's: they carry no target and no stop and
+// never auto-close. They also take no portfolio slot. A slot is used only by a trade
+// the board opened (paper or real), so a real position you entered by hand does not
+// stop the portfolio trading.
 const portSlotCount = () => PORT.open.filter(t => !t.own && !(t.real && t.real.adopted)).length;
+// Old bug: a trade with no exit price was read as price 0 and closed as "goal reached".
+// Remove those false records and give the real ledger their dollars back, once.
+const CLEAN_KEY = "ml:clean:goal0";
+function dropFalseCloses(list) {
+  const bad = [], keep = [];
+  for (const d of list || []) {
+    if (!d) continue;
+    if (d.why === "goal reached" && !(d.exit > 0)) bad.push(d); else keep.push(d);
+  }
+  const real = bad.filter(d => d.real);
+  if (real.length && LEDGER.real) {
+    let done = false;
+    try { done = localStorage.getItem(CLEAN_KEY) === "1"; } catch {}
+    if (!done) {
+      LEDGER.real.net = Math.round((LEDGER.real.net -
+        real.reduce((a, d) => a + (+d.net || 0), 0)) * 100) / 100;
+      LEDGER.real.n = Math.max(0, LEDGER.real.n - real.length);
+      ledgerSave();
+      try { localStorage.setItem(CLEAN_KEY, "1"); } catch {}
+    }
+  }
+  return keep;
+}
 function portLoad() {
   let raw = null;
   try { raw = JSON.parse(localStorage.getItem(PORT_KEY)); } catch {}
   const p = raw && Array.isArray(raw.open) ? raw : portFresh();
   p.open = (p.open || []).map(portNormalize).filter(Boolean);
-  p.done = Array.isArray(p.done) ? p.done.slice(0, PORT_DONE_MAX) : [];
+  p.done = dropFalseCloses(p.done).slice(0, PORT_DONE_MAX);
   return p;
 }
 let PORT = portFresh();
@@ -719,7 +823,7 @@ function statePull() {
       .then(d => {
         if (d && Array.isArray(d.open)) {
           PORT.open = (d.open || []).map(portNormalize).filter(Boolean);
-          PORT.done = Array.isArray(d.done) ? d.done.slice(0, PORT_DONE_MAX) : [];
+          PORT.done = dropFalseCloses(d.done).slice(0, PORT_DONE_MAX);
           portSaveLocal();
           try { portShow(); } catch {}
         }
@@ -761,11 +865,11 @@ function scoutRender(pays) {
   gs.innerHTML = (pays || []).slice(0, 20).map(h =>
     `<tr><td><a href="#" data-coin="${h.name}" style="color:#7d9bff">${h.name}</a></td>` +
     `<td>${h.call === "UP" ? "🟢" : "🔴"} ${callWord(h.call)}</td>` +
-    `<td>${h.score}%</td><td>$${(+h.goal).toFixed(2)}</td>` +
+    `<td>${h.score}%</td><td>$${(+h.goal).toFixed(2)}${h.move ? "*" : ""}</td>` +
     `<td>${h.w} min</td><td>${h.lev}X</td><td>${(+h.pct).toFixed(2)}%</td>` +
     `<td><button class="goalbtn buy" data-buycoin="${h.name}" data-side="LONG">Buy</button>` +
     `<button class="goalbtn sell" data-buycoin="${h.name}" data-side="SHORT">Sell</button></td></tr>`).join("") ||
-    `<tr><td colspan="8">No market pays the goal with a signal now.</td></tr>`;
+    `<tr><td colspan="8">No market has a reachable move and a model call now.</td></tr>`;
   gs.onclick = e => {
     const b = e.target.closest("button[data-side]");
     if (b) portPick(b.dataset.buycoin, b.dataset.side);
@@ -784,25 +888,39 @@ function portOpen(h, now = Date.now(), sidePick) {
   if (PORT.open.some(t => t.coin === h.name)) return false;
   const picked = sidePick === "LONG" || sidePick === "SHORT";
   const side = picked ? sidePick : h.call === "UP" ? "LONG" : "SHORT";
-  const pct = h.pct, stopPct = suggestSl(pct);
+  const costPct = COST.taker + SLIP;
+  const lev = h.lev || 10;
+  const pct = h.pct;
+  const stopPct = h.stopPct !== undefined ? h.stopPct : suggestSl(pct);
   const up = side === "LONG";
-  PORT.open.push({ coin: h.name, side, goal: h.goal, lev: h.lev, w: h.w, score: h.score,
-    pct, stopPct, entry: h.px, openT: now,
+  const t = { coin: h.name, side, goal: h.goal, lev, N: h.N || STAKE * lev,
+    w: h.w, score: h.score, pct, stopPct, costPct, entry: h.px, openT: now,
     target: h.px * (up ? 1 + pct / 100 : 1 - pct / 100),
     stop: h.px * (up ? 1 - stopPct / 100 : 1 + stopPct / 100),
-    why: picked ? `you picked ${side}` : `${callWord(h.call)} call at ${h.score}%` });
+    why: picked ? `you picked ${side}` : `${callWord(h.call)} call at ${h.score}%` };
+  PORT.open.push(t);
   portSave();
-  const t = PORT.open[PORT.open.length - 1];
   if (LIVE.on) liveOpen(t);          // a real market order, when Live is on
   return true;
 }
 // A Buy/Sell click on a goal-scout row. Opens the trade and tells you what will close it.
-function portPick(name, side, now = Date.now()) {
-  const h = SCOUT.get(name);
+// A click on the other side needs that side's own reach check, so read fresh candles.
+async function portPick(name, side, now = Date.now()) {
+  let h = SCOUT.get(name);
   if (!h) return { ok: false, msg: `${name} is not in the goal scout list now.` };
   if (PORT.open.some(t => t.coin === name)) return { ok: false, msg: `${name} already has an open trade.` };
   if (portSlotCount() >= PORT_MAX)
     return { ok: false, msg: `A trade is already open (${PORT.open.filter(t => !t.own && !(t.real && t.real.adopted))[0]?.coin || PORT.open[0]?.coin}). It closes at target or stop first.` };
+  const want = side === "LONG" || side === "SHORT" ? side : h.side;
+  if (want && h.side && want !== h.side) {
+    try {
+      const k = await candles(name, 45);
+      const fit = h.move ? moveFit(name, k, maxLevOf(name), want)
+        : goalFit(name, k, h.goal, maxLevOf(name), want);
+      if (!fit) return { ok: false, msg: `No ${want} setup on ${name} now: the normal move does not reach the target.` };
+      h = { ...h, ...fit };
+    } catch (e) { return { ok: false, msg: `Could not read ${name}: ${e.message}` }; }
+  }
   if (!portOpen(h, now, side)) return { ok: false, msg: `Could not open ${name}.` };
   const t = PORT.open[PORT.open.length - 1];
   const msg = `${LIVE.on ? "Real order sent to the signer" : "Paper trade"}: ${t.side} ${t.coin} ` +
@@ -812,14 +930,14 @@ function portPick(name, side, now = Date.now()) {
   portShow();
   return { ok: true, msg, trade: t };
 }
-// Close one paper trade at a price. Net is the move minus the maker round-trip cost,
-// in dollars at the leverage the trade opened with. A loss never goes past the stake.
+// Close one paper trade at a price. Net is the move minus the round-trip cost, in
+// dollars at the size the trade opened with. A loss never goes past the margin.
+// The real position is closed before this runs, so the record never gets ahead of the
+// exchange.
 function portClose(t, px, why, now = Date.now()) {
   const move = (px / t.entry - 1) * 100 * (t.side === "LONG" ? 1 : -1);
-  // A real trade is worth its real size, and its close is a market order, so it pays the
-  // taker cost. A paper trade is worth the stake at its own leverage, at the maker cost.
-  const N = t.real ? t.real.notional : STAKE * (t.lev || 10);
-  const cost = t.real ? COST.taker : PLAN;
+  const N = t.real ? t.real.notional : (t.N || STAKE * (t.lev || 10));
+  const cost = t.costPct !== undefined ? t.costPct : (t.real ? COST.taker : PLAN);
   const floor = t.real ? -N / (t.real.lev || 1) : -STAKE;   // a loss stops at the margin
   const net = Math.max(floor, (move - cost) / 100 * N);
   // Real dollars and paper dollars go in different lines, so the account value can still
@@ -830,10 +948,22 @@ function portClose(t, px, why, now = Date.now()) {
     real: t.real ? t.real.notional : null });
   PORT.done.length = Math.min(PORT.done.length, PORT_DONE_MAX);
   portSave();
-  // A real position the board opened is closed here too, and the check skips it for two
-  // minutes so the close still on its way is not adopted back. Your own trade is yours.
-  if (t.real && !t.own && !t.realClosed) { liveSkipSet(t.coin); liveClose(t); }
   return `Closed ${t.coin} ${t.side} at ${px}: ${money(net)}`;
+}
+// A trade leaves the open list only after its real close succeeds. A failed close keeps
+// the trade open and retries on the next tick.
+const CLOSING = new Set();
+async function portExit(t, px, why, now) {
+  if (CLOSING.has(t.coin)) return;
+  CLOSING.add(t.coin);
+  try {
+    if (t.real && !t.realClosed) {
+      liveSkipSet(t.coin);
+      await liveClose(t);
+      if (!t.realClosed) return;           // stays open, retries next tick
+    }
+    if (PORT.open.includes(t)) portClose(t, px, why, now);
+  } finally { CLOSING.delete(t.coin); }
 }
 // Check the open trades against fresh 1-minute candles. Stop before target: one candle
 // can touch both prices, and the worse price is the safe assumption for paper.
@@ -842,18 +972,23 @@ async function portTick() {
   for (const t of PORT.open.slice()) {
     try {
       const k = await candles(t.coin, Math.max(30, Math.ceil((now - t.openT) / M) + 3));
-      const w = k.filter(b => b.t + M > t.openT);
-      if (!w.length) continue;
-      const hi = Math.max(...w.map(b => +b.h)), lo = Math.min(...w.map(b => +b.l));
+      const w = k.filter(b => b.t >= t.openT);   // no prices from before entry
       const px = +k[k.length - 1].c;
-      t.now = px; t.moved = (px / t.entry - 1) * 100 * (t.side === "LONG" ? 1 : -1);
-      if (t.own && !(t.real && t.real.adopted) && (!t.target || !t.stop)) continue;   // your own trade: the board does not close it
+      const hi = Math.max(px, ...w.map(b => +b.h));
+      const lo = Math.min(px, ...w.map(b => +b.l));
+      t.now = px;
+      t.moved = (px / t.entry - 1) * 100 * (t.side === "LONG" ? 1 : -1);
+
+      if (t.own) continue;                       // must come before the guard
+      if (!(px > 0 && t.target > 0 && t.stop > 0)) {
+        pauseLive("missing price, target or stop on " + t.coin);
+        continue;
+      }
       const up = t.side === "LONG";
-      const adopted = !!(t.real && t.real.adopted);
-      if (up ? lo <= t.stop : hi >= t.stop) portClose(t, t.stop, "stop loss", now);
-      else if (up ? hi >= t.target : lo <= t.target) portClose(t, t.target, "goal reached", now);
-      else if (!adopted && now - t.openT > t.w * M) portClose(t, px, "window over, closed at market", now);
-    } catch {}
+      if (up ? lo <= t.stop : hi >= t.stop) await portExit(t, t.stop, "stop loss", now);
+      else if (up ? hi >= t.target : lo <= t.target) await portExit(t, t.target, "goal reached", now);
+      else if (now - t.openT > t.w * M) await portExit(t, px, "window over, closed at market", now);
+    } catch (e) { liveMsg(`Check failed on ${t.coin}: ${e.message}`); }
   }
   if (LIVE.on) await liveSync();     // the real positions must match these open trades
   portShow();
@@ -868,8 +1003,8 @@ function portShow() {
     `<td>${new Date(t.openT).toLocaleTimeString()}</td>` +
     `<td>${pxS(t.entry)}</td><td>${t.now ? pxS(t.now) : "…"}</td>` +
     `<td>${t.goal ? "$" + t.goal.toFixed(2) : "-"}</td>` +
-    `<td>${(t.own && !(t.real && t.real.adopted)) ? "you exit" : pxS(t.target)}</td>` +
-    `<td>${(t.own && !(t.real && t.real.adopted)) ? "-" : pxS(t.stop)}</td>` +
+    `<td>${(t.own || (t.real && t.real.adopted)) ? "you exit" : (t.target > 0 ? pxS(t.target) : "-")}</td>` +
+    `<td>${(t.own || (t.real && t.real.adopted)) ? "-" : (t.stop > 0 ? pxS(t.stop) : "-")}</td>` +
     `<td>${t.moved === undefined || Math.abs(t.moved) < 0.005 ? "0.00%" : sgn(t.moved)}</td>` +
     `<td>${((t.own || (t.real && t.real.adopted)) ? `<button class="goalbtn" data-closecoin="${t.coin}">Close</button>` : "")}</td></tr>`).join("") ||
     `<tr><td colspan="10">No open trade. It opens one when a market from the goal scout pays.</td></tr>`;
@@ -894,7 +1029,8 @@ function portShow() {
   if (ro) ro.innerHTML = PORT.open.filter(t => t.real).map(t =>
     `<tr><td>${t.coin}</td><td>${t.side}</td><td>${new Date(t.openT).toLocaleTimeString()}</td>` +
     `<td>${pxS(t.entry)}</td><td>${t.now ? pxS(t.now) : "…"}</td>` +
-    `<td>${t.goal ? "$" + t.goal.toFixed(2) : "-"}</td><td>${pxS(t.target)}</td><td>${pxS(t.stop)}</td>` +
+    `<td>${t.goal ? "$" + t.goal.toFixed(2) : "-"}</td><td>${t.target > 0 ? pxS(t.target) : "-"}</td>` +
+    `<td>${t.stop > 0 ? pxS(t.stop) + (t.stopSet ? " ✓" : " (pending)") : "-"}</td>` +
     `<td>${t.moved === undefined || Math.abs(t.moved) < 0.005 ? "0.00%" : sgn(t.moved)}</td>` +
     `<td class="${(t.moved||0) >= 0 ? "yes" : "no"}">${t.real ? money((t.moved||0)/100*t.real.notional) : "-"}</td></tr>`).join("") ||
     `<tr><td colspan="10">No real trade open. Turn Live on and a market will open one.</td></tr>`;
@@ -910,77 +1046,67 @@ function portShow() {
   }
 }
 
-// THE PLAN: your dollar goal, the window that pays it, and the leverage that does it.
-// The target is 0.8 of the picked window's normal move, but never under the cost. The
-// leverage is then the smallest one that turns that net move into your goal, rounded
-// up, and it never goes above levCap. The model picks the window that needs the least
-// leverage, so it picks the window with the biggest normal move. If no window pays the
-// goal inside that cap, the plan says so and the board does not open a trade.
-function plan(state, goalPick, k = CH) {
-  const goal = goalPick !== undefined ? goalPick : planGoal(state, k);
-  const cap = levCap(goal), rows = WINDOWS.map(w => goalRow(goal, w, k));
-  const fit = rows.filter(r => r.ok).sort((a, b) => a.lev - b.lev || a.w - b.w)[0];
-  if (fit) return { goal, w: fit.w, reach: fit.reach, lev: fit.lev, fit: true, rows, cap,
-    pct: goal * 100 / (STAKE * fit.lev) + PLAN };
-  const best = rows.filter(r => r.reach !== null).sort((a, b) => b.net - a.net)[0];
-  return { goal, w: best ? best.w : WINDOWS[0], reach: best ? best.reach : null,
-    lev: cap, fit: false, rows, cap,
-    pct: best && best.pct !== null ? best.pct : PLAN * AUTO_COST_HEADROOM,
-    need: best && best.net > 0 ? Math.ceil(goal * 100 / (STAKE * best.net)) : null };
+// THE PLAN: set the size first (MY_LEV_CAP, MAX_NOTIONAL), then check if the goal is
+// reachable now. Each window asks sizeTrade with the trade's own side and the market's
+// leverage limit. The model picks the window with the biggest normal move that passes.
+// If no window pays the goal inside our caps, the plan says so and no trade opens.
+function plan(state, goalPick, k = CH, side, maxLev) {
+  const sd = planSide(state, side, k);
+  const ml = maxLev || maxLevOf(COIN);
+  const goal = goalPick !== undefined ? goalPick : planGoal(state, k, sd, ml);
+  const cap = Math.min(ml, MY_LEV_CAP);
+  const rows = WINDOWS.map(w => Object.assign({ w, side: sd },
+    sizeTrade(goal, sd, w, k, ml)));
+  const fit = rows.filter(r => r.ok).sort((a, b) => b.reach - a.reach || a.w - b.w)[0];
+  if (fit) return { goal, side: sd, w: fit.w, reach: fit.reach, lev: fit.lev, N: fit.N,
+    fit: true, rows, cap, pct: fit.pct, stopPct: fit.stopPct, loss: fit.loss,
+    liqPct: 100 / fit.lev - 50 / ml };
+  const best = rows.filter(r => r.reach !== null).sort((a, b) => b.reach - a.reach)[0]
+    || rows[0];
+  return { goal, side: sd, w: best.w, reach: best.reach, lev: best.lev, N: best.N,
+    fit: false, rows, cap, pct: best.pct, stopPct: best.stopPct, loss: best.loss,
+    liqPct: 100 / best.lev - 50 / ml };
 }
 
 // What the goal needs, and whether this market can give it now.
 function goalLine(state) {
   const p = plan(state), auto = goalOf(state) === GOAL_AUTO;
-  const head = auto
-    ? `Goal auto: the biggest goal that works now is $${p.goal.toFixed(2)}`
+  const head = auto ? "Goal auto"
     : `Goal $${p.goal.toFixed(2)} net above your $${STAKE.toFixed(2)} stake`;
-  if (p.reach === null) return (auto ? "Goal auto: waiting for candles."
-    : head + ". Waiting for candles.");
-  // Auto picked the smallest goal and even that does not fit: say so, and do not call it
-  // the biggest goal that works.
-  if (auto && !p.fit) {
-    if (!(p.rows.some(r => r.net > 0)))
-      return `Goal auto: no goal works now. No window gives more than the ` +
-        `${PLAN.toFixed(2)}% maker cost, so any trade loses money.`;
-    return `Goal auto: no goal works now. The best window (${p.w} min) moves ` +
-      `${p.reach.toFixed(2)}%, so even $${p.goal.toFixed(2)} would need ` +
-      `${p.need === null ? "more" : p.need + "X"}, above the ${p.cap}X stop-loss ` +
-      "limit. The board waits for a bigger move.";
-  }
-  if (p.fit) return head + `: reachable now. The model picks a ${p.w}-minute window at ` +
-    `${p.lev}X, so a ${p.pct.toFixed(2)}% move pays it: ` +
-    `${money(dollars(p.pct - PLAN, p.lev))} net on a $${STAKE.toFixed(2)} stake.`;
-  const best = p.rows.filter(r => r.reach !== null).sort((a, b) => b.net - a.net)[0];
-  if (!(best.net > 0)) return head + `. No window gives more than the ` +
-    `${PLAN.toFixed(2)}% maker cost now, so any trade loses money.`;
-  const would = Math.ceil(p.goal * 100 / (STAKE * best.net));
-  // Say which goal does work now, so you can press that button instead.
-  const can = GOALS.filter(g => g < p.goal && plan(state, g).fit).sort((a, b) => b - a)[0];
-  return head + `: not reachable now. The best window (${best.w} min) moves ` +
-    `${best.reach.toFixed(2)}%, so the most you can make inside the ${p.cap}X stop-loss ` +
-    `limit is ${money(dollars(best.net, p.cap))}, and $${p.goal.toFixed(2)} would need ` +
-    `about ${would}X.` +
-    (can ? ` The biggest goal that works now is $${can.toFixed(2)}.` : "");
+  if (p.reach === null) return head + ": waiting for candles.";
+  const why = p.pct > AUTO_MARGIN * p.reach
+    ? `The best ${p.w}-minute window moves ${p.reach.toFixed(2)}%, but the goal needs ` +
+      `${p.pct.toFixed(2)}%.`
+    : p.stopPct > 0.5 * p.liqPct
+      ? `The ${p.stopPct.toFixed(2)}% stop is past half the liquidation distance at ${p.lev}X.`
+      : `A ${p.stopPct.toFixed(2)}% stop costs ${money(-p.loss)}, more than half your ` +
+        `$${STAKE.toFixed(2)} stake.`;
+  if (!p.fit) return head + (auto ? ": no goal works now. "
+    : `: $${p.goal.toFixed(2)} is not reachable now. `) +
+    why + " The board waits for a bigger move.";
+  return (auto ? `Goal auto: the biggest goal that works now is $${p.goal.toFixed(2)}` : head) +
+    `: reachable now in a ${p.w}-minute window. At ${p.lev}X the size is $${p.N.toFixed(2)}, ` +
+    `so a ${p.pct.toFixed(2)}% ${p.side} move pays it; the stop is ${p.stopPct.toFixed(2)}% ` +
+    `and risks ${money(-p.loss)}.`;
 }
 
 // Which window the model picks, and why.
 function windowPick(state) {
   const p = plan(state);
   const list = p.rows.map(r => `${r.w} min ${r.reach === null ? "?" : r.reach.toFixed(2) + "%"}`).join(", ");
-  return `Normal move by window: ${list}. ` + (p.fit
-    ? `The model picks ${p.w} minutes, the window that pays the goal with the least ` +
-      `leverage: ${p.lev}X. The stop-loss limit is ${p.cap}X.`
+  return `Normal ${p.side} move by window: ${list}. ` + (p.fit
+    ? `The model picks ${p.w} minutes, the window with the biggest move that reaches the ` +
+      `goal at ${p.lev}X with $${p.N.toFixed(2)} size.`
     : `No window pays ${goalOf(state) === GOAL_AUTO ? "any goal" : `a $${p.goal.toFixed(2)} goal`} ` +
-      `with the stop under your $${STAKE.toFixed(2)} stake (limit ${p.cap}X) now, so the board waits.`);
+      `inside the ${p.lev}X leverage cap and the $${STAKE.toFixed(2)} stake risk limit now, ` +
+      "so the board waits.");
 }
 
-// ONE RULE for take profit: the move that turns the normal move of the picked window
-// into your dollar goal. No take profit learns: a learned level lost to the best fixed
-// level on every market we tested (BTC, ETH, TSLA, 48 h).
-function takeProfit(state) {
-  const p = plan(state);
-  return { pct: p.pct, lev: p.lev, win: p.w, goal: p.goal, reach: p.reach, fit: p.fit, cap: p.cap };
+// ONE RULE for take profit: the move that turns the planned size into your dollar goal.
+function takeProfit(state, side) {
+  const p = plan(state, undefined, CH, side);
+  return { pct: p.pct, stopPct: p.stopPct, lev: p.lev, N: p.N, win: p.w, goal: p.goal,
+    reach: p.reach, fit: p.fit, cap: p.cap, side: p.side, loss: p.loss, liqPct: p.liqPct };
 }
 
 // The stop you actually use: the target's suggestion while the follower is on, else
@@ -1016,9 +1142,10 @@ function openPos(state, px, side, why) {
   const lateSec = sig ? Math.round((t - (sig.t + M)) / 1000) : null;
   // Freeze the plan for this trade: the target, the stop and the leverage stay as they
   // were at the fill. A moving target would close the trade early or late.
-  const tp = takeProfit(state), sl = stopLoss(state);
-  state.pos = { side: side === "BUY" ? "LONG" : "SHORT", px, t, signal: sig, lateSec, why,
-    lev: tp.lev, tp: tp.pct, sl: sl.pct,
+  const dir = side === "BUY" ? "LONG" : "SHORT";
+  const tp = takeProfit(state, dir), sl = stopLoss(state);
+  state.pos = { side: dir, px, t, signal: sig, lateSec, why,
+    lev: tp.lev, N: tp.N, tp: tp.pct, sl: sl.pct,
     runUntil: t + tp.win * M, sigMovePct: sig ? (px / sig.px - 1) * 100 : null };
   const late = lateSec === null ? "" : lateSec >= 0
     ? `, filled ${lateSec}s after the call` : `, filled ${-lateSec}s before the call`;
@@ -1060,11 +1187,13 @@ function auto(state, pxIn, qIn) {
   if (Date.now() < state.blockUntil) return null;
   if (!recent || !q.call || score < c.thr) return null;
   // Only open when the market can give the goal: hunt for the trade, not any trade.
-  const tp = takeProfit(state);
+  const dir = q.call === "UP" ? "LONG" : "SHORT";
+  const tp = takeProfit(state, dir);
   if (!tp.fit)
-    return `No trade: a $${tp.goal.toFixed(2)} goal needs more than this market gives now ` +
-      `(the ${tp.win}-minute window moves ${tp.reach === null ? "?" : tp.reach.toFixed(2) + "%"}, ` +
-      `with the stop under your $${STAKE.toFixed(2)} stake, limit ${tp.cap}X). ` +
+    return `No trade: a $${tp.goal.toFixed(2)} goal needs a ${tp.pct.toFixed(2)}% move ` +
+      `in ${tp.win} minutes at ${tp.lev}X with $${tp.N.toFixed(2)} size, and the normal ` +
+      `${dir} move is ${tp.reach === null ? "?" : tp.reach.toFixed(2) + "%"} ` +
+      `(stop ${tp.stopPct.toFixed(2)}% risks ${money(-tp.loss)}). ` +
       `The board waits for a bigger move or a smaller goal.`;
   return openPos(state, px, q.call === "UP" ? "BUY" : "SELL",
     `auto ${q.call} call at ${Math.round(score)}%`);   // score is already percent
@@ -1084,9 +1213,8 @@ const sides = c => `fee ${c.fee.toFixed(3)}%` +
 const nameOf = c => `${c.label} (${sides(c)})`;
 const roundTrip = c => 2 * (c.fee + c.slip);            // both sides, percent of the position
 const COST = Object.fromEntries(CASES.map(c => [c.key, roundTrip(c)]));   // 0.03, 0.13, 0.80
-// The plan uses the maker cost. You enter and exit with a limit order, so you pay the
-// maker fee and no slippage. A $2 stake at 0.13% cost cannot pay $0.50 on a quiet BTC
-// move; at 0.03% it can, because the leverage that pays it stays under the stop limit.
+// The record-only scalper ledger uses the maker cost. The portfolio plan uses the taker
+// cost plus SLIP (0.13 + 0.02 = 0.15%), because entry and close are market orders.
 const PLAN = COST.maker;
 // The help text under Your fills is built from the same cases, never typed by hand.
 function costHelp() {
@@ -1417,24 +1545,33 @@ function show(coin) {
     S.cfg.sl = stop.pct;
     if (sb.value !== p3(stop.pct)) sb.value = p3(stop.pct);
   }
-  const wm = tp.win, risk = dollars(stop.pct, tp.lev);
+  const wm = tp.win, risk = tp.stopPct * tp.N / 100;
   $("tpshow").textContent = tp.fit
     ? `Goal $${tp.goal.toFixed(2)} net above your $${STAKE.toFixed(2)} stake: the model picks ` +
-      `${wm} minutes at ${tp.lev}X, so the target is a ${tp.pct.toFixed(2)}% price move ` +
-      `($${dollars(tp.pct, tp.lev).toFixed(2)} before costs). ` +
+      `${wm} minutes at ${tp.lev}X with $${tp.N.toFixed(2)} size, so the target is a ` +
+      `${tp.pct.toFixed(2)}% ${tp.side} price move. ` +
       `Stop loss ${p3(stop.pct)}% ` +
-      (stop.auto ? `(${SL_RATIO} times the target, the default)` : "(set by you)") +
-      ` risks ${money(-risk)} at ${tp.lev}X.` +
+      (stop.auto ? `(${SL_RATIO === 1 ? "same as" : SL_RATIO + " times"} the target, the default)` : "(set by you)") +
+      ` risks ${money(-risk)}.` +
       (risk > STAKE ? ` That is more than your $${STAKE.toFixed(2)} stake, so a real exchange ` +
         "would close the trade before the stop." : "")
-    : `Goal $${tp.goal.toFixed(2)} net: not reachable now. It needs about ` +
-      `${plan(S).need === null ? "more" : plan(S).need + "X"} at ${wm} minutes. The limit ` +
-      `is ${tp.cap}X, so the stop loss stays under your $${STAKE.toFixed(2)} stake. ` +
+    : `Goal $${tp.goal.toFixed(2)} net: not reachable now. At ${tp.lev}X the size is ` +
+      `$${tp.N.toFixed(2)}: the target needs a ${tp.pct.toFixed(2)}% move in ${wm} minutes, ` +
+      `the normal ${tp.side} move is ${tp.reach === null ? "?" : tp.reach.toFixed(2) + "%"}, ` +
+      `and a ${tp.stopPct.toFixed(2)}% stop risks ${money(-risk)}. ` +
       `The board waits for a bigger move.`;
   const wp = $("windows");
   if (wp) wp.textContent = windowPick(S);   // which window can pay the most now
   const gl = $("goal");
-  if (gl) gl.textContent = goalLine(S);     // what the goal needs
+  if (gl) {                                 // what the goal needs
+    let line = goalLine(S);
+    if (!tp.fit) {
+      const mv = moveFit(COIN, CH, maxLevOf(COIN), tp.side);
+      if (mv) line += ` Move scout: nearest reachable move is ${mv.pct.toFixed(2)}% in ` +
+        `${mv.w} min for ${money(mv.goal)} net (goal auto-adjusted).`;
+    }
+    gl.textContent = line;
+  }
   const slBtn = $("slauto");
   if (slBtn) {
     slBtn.textContent = stop.auto ? "Stop follows the target ✓" : "Match stop to target";
@@ -1444,20 +1581,20 @@ function show(coin) {
   const reach = tp.reach, el = $("reach"), mv = reach === null ? null : reach.toFixed(2);
   if (reach === null) {
     el.className = "";
-    el.textContent = `Normal ${wm}-minute move: waiting for candles.`;
-  } else if (tp.pct > 2 * reach) {
-    el.className = "warn";
-    el.textContent = `⚠ Normal ${wm}-minute move for ${coin}: ${mv}%. The ${tp.pct.toFixed(2)}% target ` +
-      `needs ${(tp.pct / reach).toFixed(0)} times that move, so it will almost never be reached. ` +
-      `The board will not open a trade for it.`;
+    el.textContent = `Normal ${wm}-minute ${tp.side} move: waiting for candles.`;
   } else if (tp.pct > reach) {
-    el.className = "";
-    el.textContent = `Normal ${wm}-minute move for ${coin}: ${mv}%. The ${tp.pct.toFixed(2)}% target ` +
-      `is above it, so the board will not open a trade for it.`;
+    el.className = "warn";
+    el.textContent = `⚠ Normal ${wm}-minute ${tp.side} move for ${coin}: ${mv}%. The ` +
+      `${tp.pct.toFixed(2)}% target is above it, so the board will not open a trade for it.`;
+  } else if (tp.pct > AUTO_MARGIN * reach) {
+    el.className = "warn";
+    el.textContent = `⚠ Normal ${wm}-minute ${tp.side} move for ${coin}: ${mv}%. The ` +
+      `${tp.pct.toFixed(2)}% target is higher than ${AUTO_MARGIN} of that move, so the board ` +
+      "will not open a trade for it.";
   } else {
     el.className = "";
-    el.textContent = `Normal ${wm}-minute move for ${coin}: ${mv}%. The ${tp.pct.toFixed(2)}% target ` +
-      `is inside it, so the board will hunt for it.`;
+    el.textContent = `Normal ${wm}-minute ${tp.side} move for ${coin}: ${mv}%. The ` +
+      `${tp.pct.toFixed(2)}% target is inside it, so the board will hunt for it.`;
   }
   $("log").innerHTML = S.log.slice(0, 20).map(e => `<tr><td>${new Date(e.t + M).toLocaleTimeString()}</td><td>${Number(e.price)}</td><td>${e.call || "-"}</td><td>${e.right === null ? "skipped" : e.right ? "✅ right" : "❌ wrong"}</td></tr>`).join("");
   $("fills").innerHTML = S.trades.length ? S.trades.slice(0, 15).map(e => {
@@ -1557,8 +1694,8 @@ if (typeof document !== "undefined") {
     if (!S) return $("now").textContent = "Press Start first.";
     S.cfg.slAuto = true;
     settings();
-    save_(`Stop loss follows the target: ${p3(S.cfg.sl)}% (${SL_RATIO} times the ` +
-      `${takeProfit(S).pct.toFixed(2)}% target), so it moves when the target or the leverage changes.`);
+    save_(`Stop loss follows the target: ${p3(S.cfg.sl)}% (${SL_RATIO === 1 ? "same as" : SL_RATIO + " times"} ` +
+      `the ${takeProfit(S).pct.toFixed(2)}% target), so it moves when the target or the leverage changes.`);
   };
   // Profit goal: the net dollars you want above your stake. The model picks the
   // window and the leverage that pay it.
@@ -1571,9 +1708,10 @@ if (typeof document !== "undefined") {
       ? `Goal auto: the board uses the biggest goal that works now, $${tp.goal.toFixed(2)}. `
       : `Goal $${tp.goal.toFixed(2)} net above your $${STAKE.toFixed(2)} stake: `) +
       (tp.fit
-        ? `${tp.win} minutes at ${tp.lev}X, a ${tp.pct.toFixed(2)}% price move. ` +
-          `Stop loss ${p3(stop.pct)}%.`
-        : `not reachable now: the stop-loss limit is ${tp.cap}X. The board waits for a ` +
+        ? `${tp.win} minutes at ${tp.lev}X with $${tp.N.toFixed(2)} size, a ${tp.pct.toFixed(2)}% ` +
+          `${tp.side} price move. Stop loss ${p3(stop.pct)}%.`
+        : `not reachable now: the normal ${tp.side} move (${tp.reach === null ? "?" : tp.reach.toFixed(2) + "%"}) ` +
+          `does not reach the ${tp.pct.toFixed(2)}% target at ${tp.lev}X. The board waits for a ` +
           "bigger move or a smaller goal."));
   }; });
   // The maker: reads the live book and the last trades, and steps the paper quotes.
@@ -1617,22 +1755,30 @@ if (typeof document !== "undefined") {
       const m = await markets();
       const list = byVolume(m.main, SCAN_MAIN).concat(byVolume(m.xyz, SCAN_XYZ))
         .filter(c => !SKIP_COINS.has(c.name));
-      const rows = [], pays = [], want = S ? goalOf(S) : GOAL_AUTO;
+      const rows = [], pays = [], moves = [], want = S ? goalOf(S) : GOAL_AUTO;
       for (let i = 0; i < list.length; i += 6) {
         if (i) await new Promise(r => setTimeout(r, 300));
         const part = await Promise.all(list.slice(i, i + 6).map(async c => {
           try {
             const k = await candles(c.name, 45);
-            return { name: c.name, row: scanRow(c.name, k), k };
+            return { name: c.name, row: scanRow(c.name, k), k, maxLev: c.maxLev };
           } catch { return null; }
         }));
         part.forEach(x => {
           if (!x) return;
           if (x.row) rows.push(x.row);
-          // A market goes in only if it pays the goal AND the model has a call for it.
-          const fit = marketGoal(x.name, x.k, want), sig = callOf(S, x.k);
-          if (fit && sig && sig.call)
-            pays.push({ ...fit, ...sig, px: +x.k[x.k.length - 1].c });
+          // A market goes in only if the model has a call AND that side pays the goal.
+          const sig = callOf(S, x.k);
+          if (!sig || !sig.call) return;
+          const side = sig.call === "UP" ? "LONG" : "SHORT";
+          const fit = marketGoal(x.name, x.k, want, x.maxLev, side);
+          if (fit) pays.push({ ...fit, ...sig, px: +x.k[x.k.length - 1].c });
+          else {
+            // No market pays the pinned goal: the move scout takes the best move that is
+            // reachable now and adjusts the goal to what that move pays after cost.
+            const mv = moveFit(x.name, x.k, x.maxLev, side);
+            if (mv) moves.push({ ...mv, ...sig, px: +x.k[x.k.length - 1].c });
+          }
         });
       }
       rows.sort((a, b) => b.worth - a.worth);
@@ -1640,17 +1786,20 @@ if (typeof document !== "undefined") {
       // Do not re-rank by score: the first market with a call is the default trade.
       // The portfolio takes the best market from the scout while a slot is free, then
       // checks its open trades with fresh prices.
+      moves.sort((a, b) => b.reach - a.reach || a.w - b.w);
+      const picks = pays.length ? pays : moves.slice(0, 20);
       if (portSlotCount() < PORT_MAX)
-        for (const h of pays) if (portOpen(h)) break;
+        for (const h of picks) if (portOpen(h)) break;
       await portTick();
-      // The goal scout: the markets that pay the goal now, for the same 45 minutes.
-      SCOUT = new Map(pays.map(h => [h.name, h]));
-      scoutRender(pays);
+      // The goal scout: the markets that pay the goal now, or the move scout's nearest
+      // reachable moves when the pinned goal is not reachable.
+      SCOUT = new Map(picks.map(h => [h.name, h]));
+      scoutRender(picks);
       linkCoins(document.getElementById("goalscout"));
       portSave();
       const ge = $("goalscoute");
-      if (ge) ge.textContent = `(${pays.length} of ${rows.length} markets, ` +
-        `${new Date().toLocaleTimeString()})`;
+      if (ge) ge.textContent = `(${picks.length} of ${rows.length} markets, ` +
+        (pays.length ? "" : "move scout, ") + `${new Date().toLocaleTimeString()})`;
       scoutShow();
     } catch (e) {
       $("goalscoute").textContent = "(scan failed: " + e.message + ")";
@@ -1719,14 +1868,15 @@ if (typeof module !== "undefined") module.exports = { fresh, pretrain, update, t
   closePos, openPos, takeProfit, scanRow, byVolume, load, windowRun, measureRuns, RUN, COST, netAll,
   typicalRun, CASES, roundTrip, nameOf, costHelp, sides,
   suggestSl, SL_RATIO, AUTO_MARGIN, AUTO_COST_HEADROOM, WINDOWS, winMin, normalMove, windowPick,
-  p3, stopLoss, goalLine, plan, planGoal, goalRow, goalFit, marketGoal, callOf, callWord,
-  goalOf, GOALS, GOAL_AUTO, levCap, LEV_MAX, PLAN,
+  p3, stopLoss, goalLine, plan, planGoal, sizeTrade, planSide, goalFit, marketGoal, moveFit, callOf, callWord,
+  goalOf, GOALS, GOAL_AUTO, MY_LEV_CAP, MAX_NOTIONAL, SLIP, PLAN, maxLevOf,
   mmFresh, mmLoad, mmBook, mmVol, mmPlan, mmStep, mmMoney,
   MM_POLL, MM_D, MM_MIN_D, MM_ADVERSE, MM_HOLD, MM_MAX_LEAN, MM_STRONG, MAKER, TAKER,
-  PORT_MAX, portFresh, portLoad, portOpen, portPick, portClose, portShow, portTick, portAll: () => PORT,
+  PORT_MAX, portFresh, portLoad, portOpen, portPick, portClose, portExit, portShow, portTick,
+  dropFalseCloses, portAll: () => PORT,
   scoutAll: () => SCOUT, scoutWalletLine,
   LIVE_KEY, LIVE_URL, liveFresh, liveLoad, liveSave, liveApi, liveCheck, liveShow,
-  liveOpen, liveClose, liveCloseAll, liveSync, realLevels, portAdopt, closeOwn,
+  liveOpen, liveClose, liveCloseAll, liveSync, ensureStop, levelsAt, portAdopt, closeOwn,
   liveAll: () => LIVE,
   LED_START, LEDGERS, ledgerAdd, ledgerBal, ledgerLoad, ledgersFresh, walletLoad, walletShow,
   WALLET_NETS, walletAll: () => WALLET, ledgerAll: () => LEDGER };
