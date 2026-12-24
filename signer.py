@@ -20,7 +20,7 @@ import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse
+from urllib.parse import urlparse, parse_qs
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 BASE = {"mainnet": "https://api.hyperliquid.xyz", "testnet": "https://api.hyperliquid-testnet.xyz"}
@@ -250,6 +250,20 @@ class Handler(BaseHTTPRequestHandler):
                                         "signer": WALLET.address, "accountValue": float(bal or 0),
                                         "maxNotional": MAX_NOTIONAL, "minNotional": MIN_NOTIONAL,
                                         "open": positions()})
+        if path == "/meta":
+            qs = parse_qs(urlparse(self.path).query)
+            coin = (qs.get("coin") or [""])[0].strip()
+            m = meta_of(coin)
+            if not m:
+                return self.send_json(404, {"ok": False, "error": f"unknown market {coin}"})
+            try:
+                mid = mid_of(coin)
+            except Exception:
+                mid = None
+            return self.send_json(200, {"ok": True, "coin": coin,
+                                        "maxLeverage": int(m.get("maxLeverage") or 10),
+                                        "szDecimals": int(m.get("szDecimals") or 0),
+                                        "mid": mid})
         if path == "/positions":
             return self.send_json(200, {"ok": True, "network": NET, "open": positions()})
         if path == "/state":

@@ -488,9 +488,16 @@ async function liveOpen(t) {
       const free = Math.max(0, acct - used - 0.1);
       const maxN = +(h.maxNotional || (LIVE_H && LIVE_H.maxNotional) || 25);
       const minN = +(h.minNotional || (LIVE_H && LIVE_H.minNotional) || 10.5);
-      const lev = Math.max(1, +t.lev || 1);
-      notional = Math.min(notional, maxN, free * lev);
-      if (notional < minN) throw new Error(`not enough free margin (free ~$${free.toFixed(2)}, need ~$${(minN / lev).toFixed(2)})`);
+      // Account for the signer clamping leverage to the market's own cap: the margin
+      // the order really needs is notional / clampedLev, so size to free * clampedLev.
+      let clampedLev = Math.max(1, +t.lev || 1);
+      try {
+        const meta = await liveApi("/meta?coin=" + encodeURIComponent(t.coin));
+        if (meta && meta.maxLeverage) clampedLev = Math.min(clampedLev, +meta.maxLeverage);
+      } catch (e) { /* fall back to the requested leverage */ }
+      clampedLev = Math.max(1, clampedLev);
+      notional = Math.min(notional, maxN, free * clampedLev);
+      if (notional < minN) throw new Error(`not enough free margin (free ~$${free.toFixed(2)}, need ~$${(minN / clampedLev).toFixed(2)} at ${clampedLev}X)`);
     } catch (e) {
       if (String(e && e.message || e).includes("not enough free margin")) throw e;
     }
@@ -658,7 +665,7 @@ async function liveCloseAll() {
 // The goal scout finds markets that pay the goal now. The portfolio opens a paper trade
 // on the best of them by itself, and closes it at the goal (take profit) or at the stop.
 // One trade at a time for now. Set PORT_MAX to 4 for one trade plus three extra.
-const PORT_MAX = 1;
+const PORT_MAX = 4;
 const PORT_KEY = "ml:portfolio";
 const PORT_DONE_MAX = 30;
 const portFresh = () => ({ open: [], done: [] });
