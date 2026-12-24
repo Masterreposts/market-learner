@@ -16,7 +16,7 @@ A browser extension that learns from recent Hyperliquid prices, predicts short-t
    Stock and commodity perps need the `xyz:` prefix. They come from a separate
    Hyperliquid market, so the plain name (`TSLA`) gives no data.
 2. Choose how much history to learn from: 1h, 3h or 12h.
-3. Press **Start** and keep the tab open.
+3. Keep the tab open. The board starts the last coin by itself when the page opens (Stop stops it until you open the page again). The extension also opens the board on each browser session.
 
 | Button | What it does |
 |---|---|
@@ -429,7 +429,11 @@ the stop under your $5.00 stake **and** the model has a call. With the Auto goal
 shows the biggest goal that pays on each market. The table shows the call (bull, bear or
 quiet), the score, the goal, the window, the leverage and the price move. A quiet market
 has no call, so the board would refuse it, and it is not listed. Click a name to track
-that market and trade it.
+that market and trade it. Each row has **Buy** and **Sell** buttons: they open a trade on
+that market with the $5.00 stake and the row's plan, and the trade closes itself at the
+target or the stop. With **Live** on, the signer sends the real order with the key and
+account address in `.env.local`. The line above the table shows the wallet address and
+the signer state.
 
 The score on another market uses the weights the model learned for the coin you track,
 so it is a rough signal, not a tested one. The first scan after Start can be empty,

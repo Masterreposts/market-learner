@@ -50,7 +50,7 @@ if NET not in BASE:
     sys.exit("HL_NETWORK must be mainnet or testnet")
 BASE_URL = BASE[NET]
 ACCOUNT = (os.environ.get("HL_ACCOUNT_ADDRESS") or "").strip()
-KEY = (os.environ.get("HL_API_KEY") or "").strip()
+KEY = (os.environ.get("HL_API_KEY") or os.environ.get("HL_AGENT_PRIVATE_KEY") or "").strip()
 TOKEN = (os.environ.get("SIGNER_TOKEN") or "").strip()
 MAX_NOTIONAL = float(os.environ.get("LIVE_MAX_NOTIONAL") or 25)
 PORT = int(os.environ.get("SIGNER_PORT") or 8787)
