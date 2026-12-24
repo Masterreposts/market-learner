@@ -1465,10 +1465,6 @@ if (typeof document !== "undefined") {
   costHelp();
   portShow();          // saved trades show before Start
   fillPicker();
-  // Keep it running: remember the last coin and start it when the page opens, so you do
-  // not press Start on every session. Stop still stops it until the page is opened again.
-  try { const last = localStorage.getItem("ml:lastcoin"); if (last) $("coin").value = last; } catch {}
-  $("start").click();
 
   // The scout: watches many markets in the background and lists the loudest signals
   // Click a market name in a scout table to track it.
@@ -1573,6 +1569,10 @@ if (typeof document !== "undefined") {
     portTimer = setInterval(portTick, 20000);   // check open trades twice a minute
     portShow();
   };
+  // Keep it running: remember the last coin and start it when the page opens, so you do
+  // not press Start on every session. Stop still stops it until the page is opened again.
+  try { const last = localStorage.getItem("ml:lastcoin"); if (last) $("coin").value = last; } catch {}
+  $("start").click();
 }
 if (typeof module !== "undefined") module.exports = { fresh, pretrain, update, trade, auto,
   closePos, openPos, takeProfit, scanRow, byVolume, load, windowRun, measureRuns, RUN, COST, netAll,
