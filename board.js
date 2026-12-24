@@ -31,7 +31,7 @@ function learn(w, x, up) {           // nudge weights toward what really happene
 // goal = the net dollars you want above the stake ($0.50 to $2.50).
 // The stake is a constant here: $2. Leverage is not a setting: the model picks it.
 const STAKE = 2;
-const GOALS = [0.5, 1, 1.5, 2, 2.5];        // net dollars above the stake
+const GOALS = [0.25, 0.5, 1];              // net dollars above the stake
 // The default goal is Auto: the model uses the biggest goal that works now, so the board
 // does not sit idle behind a goal that the stop-loss limit makes unreachable.
 const GOAL_AUTO = 0;
@@ -1642,6 +1642,9 @@ if (typeof document !== "undefined") {
   // page just follows the bot's trades from the server.
   if (typeof window !== "undefined" && window.__LIVE_TOKEN__) {
     try { const last = localStorage.getItem("ml:lastcoin"); if (last) $("coin").value = last; } catch {}
+    // Recover open trades from the server only if this browser lost its state.
+    try { const raw = JSON.parse(localStorage.getItem(PORT_KEY) || "{}");
+      if (!raw || !Array.isArray(raw.open) || !raw.open.length) statePull(); } catch { statePull(); }
     startCoin();
   } else {
     statePull();
