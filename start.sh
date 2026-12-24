@@ -4,7 +4,8 @@ export SIGNER_HOST=0.0.0.0
 cd /app
 if command -v dbus-daemon >/dev/null 2>&1; then
   mkdir -p /run/dbus
-  dbus-daemon --system 2>/dev/null || true
+  dbus-daemon --system --fork 2>/dev/null || true
+  export DBUS_SYSTEM_BUS_ADDRESS=unix:path=/run/dbus/system_bus_socket
 fi
 python3 signer.py &
 SIGNER_PID=$!

@@ -281,7 +281,7 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     if not ACCOUNT:
         sys.stderr.write("HL_ACCOUNT_ADDRESS is empty: set it, or the agent key may not trade.\n")
-            srv = ThreadingHTTPServer((HOST, PORT), Handler)
+    srv = ThreadingHTTPServer((HOST, PORT), Handler)
     print(f"signer up on http://127.0.0.1:{PORT} ({NET}), signer {WALLET.address}, "
           f"account {ACCOUNT or 'unset'}, max ${MAX_NOTIONAL:.2f} per order")
     srv.serve_forever()
