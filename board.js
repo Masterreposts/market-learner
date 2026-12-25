@@ -47,6 +47,9 @@ const AUTO_MARGIN = 0.8;
 // The auto target never goes under the round-trip cost: it stays 10% above it, so a win
 // can pay.
 const AUTO_COST_HEADROOM = 1.1;
+// Move scout: the smallest net goal a reachable move may pay. A few cents is not worth
+// a trade, so the move scout drops any market that cannot pay this much.
+const MIN_MOVE_GOAL = 0.11;
 const WINDOWS = [5, 10, 20];       // minutes a trade may take to reach its target
 // The goal: the net dollars you want above the stake. GOAL_AUTO means the board picks
 // the biggest goal that works now.
@@ -292,7 +295,9 @@ function moveFit(name, k, maxLev, side) {
     return { w, reach, pct, stopPct, loss, ok };
   }).filter(r => r && r.ok).sort((a, b) => b.reach - a.reach || a.w - b.w)[0];
   if (!best) return null;
-  return { name, goal: (best.pct - cost) * size / 100, side: sd, w: best.w, lev,
+  const goal = (best.pct - cost) * size / 100;
+  if (goal < MIN_MOVE_GOAL) return null;   // do not open a trade for a few cents
+  return { name, goal, side: sd, w: best.w, lev,
     N: size, pct: best.pct, stopPct: best.stopPct, loss: best.loss, reach: best.reach,
     move: true };
 }
@@ -514,9 +519,13 @@ function levelsAt(t, px) {
 // A real market order for a trade that just opened. The plan set the size first, so the
 // order asks for that same size and leverage. The target and the stop use the planned
 // pct and stopPct on the real fill price, without recalculating them.
+const LIVE_IN_FLIGHT = new Set();
 async function liveOpen(t) {
-  if (!LIVE.on || !t) return;
+  if (!LIVE.on || !t || t.realOn || t.real) return;
+  // Single-order guard: block only the same coin's in-flight order.
+  if (LIVE_IN_FLIGHT.has(t.coin)) return;
   t.realOn = true;
+  LIVE_IN_FLIGHT.add(t.coin);
   liveMsg(`Sending a real ${t.coin} ${t.side}...`);
   try {
     // Check the free margin for the planned size. Do not shrink the order: a smaller
@@ -566,7 +575,7 @@ async function liveOpen(t) {
   } catch (e) {
     t.realOn = false; t.realErr = e.message; portSave();
     liveMsg(`Real order failed on ${t.coin}: ${e.message}`);
-  }
+  } finally { LIVE_IN_FLIGHT.delete(t.coin); }
   liveShow();
 }
 // Close the real position of a paper trade that just closed.
@@ -604,7 +613,7 @@ async function ensureStop(t) {
 // A ready board trade for a real position the board does not know: a lost order reply, a
 // page reload, or an order you placed yourself. The entry price comes from the exchange.
 function portAdopt(p, now = Date.now()) {
-  if (SKIP_COINS.has(p.coin)) return null;   // BTC/ETH are never adopted
+  if (SKIP_COINS.has(p.coin)) return null;   // ETH is never adopted
   const px = +p.entryPx, N = Math.abs(+p.positionValue || 0), lev = Math.max(1, +p.lev || 1);
   if (!(px > 0) || !(N > 0)) return null;
   // An adopted position keeps its own exit rule. It gets no target and no stop, so the
@@ -687,7 +696,7 @@ async function liveSync() {
     // 2. Every real position must have a board trade. Adopt it, or close it.
     for (const [coin, p] of pos) {
       if (liveSkip(coin)) continue;
-      if (SKIP_COINS.has(coin)) {       // BTC/ETH are yours: warn, never adopt or close
+      if (SKIP_COINS.has(coin)) {       // ETH is yours: warn, never adopt or close
         LIVE.warned = LIVE.warned || {};
         if (!LIVE.warned[coin]) {
           LIVE.warned[coin] = true; liveSave();
@@ -749,7 +758,8 @@ async function liveCloseAll() {
 // on the best of them by itself, and closes it at the goal (take profit) or at the stop.
 // One trade at a time for now. Set PORT_MAX to 4 for one trade plus three extra.
 const PORT_MAX = 4;
-const SKIP_COINS = new Set(["BTC", "ETH"]);   // never adopt or scout these; the user trades them by hand
+const SKIP_COINS = new Set(["ETH"]);   // never adopt or scout ETH; the user trades it by hand
+const PORT_COOLDOWN = 5 * M;           // a coin that just closed waits before a new trade
 const PORT_KEY = "ml:portfolio";
 const PORT_DONE_MAX = 30;
 const portFresh = () => ({ open: [], done: [] });
@@ -884,8 +894,15 @@ function scoutRender(pays) {
 // has no open trade. The plan is frozen at the fill: target, stop and leverage stay.
 // sidePick lets Buy/Sell pick LONG or SHORT yourself; with no pick it follows the call.
 function portOpen(h, now = Date.now(), sidePick) {
+  // Single-order guard: one order per coin at a time, and no order while that coin's
+  // real order is still in flight or just closed inside the cooldown.
   if (!h || !h.px || portSlotCount() >= PORT_MAX) return false;
   if (PORT.open.some(t => t.coin === h.name)) return false;
+  // Cooldown uses this coin's latest close, not any older close.
+  const lastClose = PORT.done
+    .filter(d => d.coin === h.name)
+    .reduce((a, d) => Math.max(a, +d.closeT || 0), 0);
+  if (lastClose && now - lastClose < PORT_COOLDOWN) return false;
   const picked = sidePick === "LONG" || sidePick === "SHORT";
   const side = picked ? sidePick : h.call === "UP" ? "LONG" : "SHORT";
   const costPct = COST.taker + SLIP;
@@ -1787,9 +1804,13 @@ if (typeof document !== "undefined") {
       // The portfolio takes the best market from the scout while a slot is free, then
       // checks its open trades with fresh prices.
       moves.sort((a, b) => b.reach - a.reach || a.w - b.w);
-      const picks = pays.length ? pays : moves.slice(0, 20);
-      if (portSlotCount() < PORT_MAX)
-        for (const h of picks) if (portOpen(h)) break;
+      // The trades come from the model's calls: the strongest call opens first, and the
+      // weakest waits. Do not let one market own every slot: a coin that just closed
+      // waits out its cooldown, and the next called market takes the slot.
+      const picks = (pays.length ? pays : moves.slice(0, 20)).slice()
+        .sort((a, b) => (b.score || 0) - (a.score || 0) || (b.reach || 0) - (a.reach || 0));
+      for (const h of picks)
+        if (portSlotCount() >= PORT_MAX || portOpen(h)) break;
       await portTick();
       // The goal scout: the markets that pay the goal now, or the move scout's nearest
       // reachable moves when the pinned goal is not reachable.

@@ -11,6 +11,8 @@ Endpoints (all but /health need the header x-signer-token):
     GET  /health          what the signer sees: network, account, caps, position count
     GET  /board.html      the board itself, so page and orders share one origin
     POST /order           {"coin","side":"LONG"|"SHORT","notional","lev"?,"stopPct"?} market
+                          order, refused while another order is in flight or the coin
+                          already has an open position (single-order guard)
                           order (isolated) plus a reduce-only stop order on the exchange
     POST /stop            {"coin","stopPx"|"stopPct"?} cancel old stops and place a
                           reduce-only stop order for the open position
@@ -76,6 +78,8 @@ INFO = Info(base_url=BASE_URL, skip_ws=True)
 EX = Exchange(WALLET, base_url=BASE_URL, account_address=ACCOUNT or None,
               timeout=15)
 LOCK = threading.Lock()        # one order at a time, so sizes cannot race
+ORDER_IN_FLIGHT = set()        # single-order guard: only blocks the same coin
+ORDER_IN_FLIGHT_LOCK = threading.Lock()
 
 
 def meta_of(coin):
@@ -207,6 +211,24 @@ def do_order(body):
     coin = str(body.get("coin") or "").strip()
     if not coin:
         raise ValueError("coin is missing")
+    # Single-order guard: only the same coin's in-flight order is blocked.
+    with ORDER_IN_FLIGHT_LOCK:
+        if coin in ORDER_IN_FLIGHT:
+            raise ValueError(f"single-order guard: an order for {coin} is still in flight")
+        ORDER_IN_FLIGHT.add(coin)
+    try:
+        return _do_order(body)
+    finally:
+        with ORDER_IN_FLIGHT_LOCK:
+            ORDER_IN_FLIGHT.discard(coin)
+
+
+def _do_order(body):
+    coin = str(body.get("coin") or "").strip()
+    if not coin:
+        raise ValueError("coin is missing")
+    if any(p["coin"] == coin for p in positions()):
+        raise ValueError(f"single-order guard: already have an open position on {coin}")
     side = "LONG" if str(body.get("side", "")).upper().startswith("L") else "SHORT"
     m = meta_of(coin)
     if not m:

@@ -4,8 +4,8 @@ The model runs in board.js. It publishes its picks to state.json through the sig
     state["scout"] = [{name, goal, side, w, lev, N, pct, stopPct, loss, reach, call,
                        score, px}, ...]
     state["open"]  = the board's open trades
-This agent has no signal of its own. It reads that state, skips BTC/ETH and coins the
-board already holds, then opens one paper trade with exit_agent using the board's exact
+This agent has no signal of its own. It reads that state, skips ETH and coins the
+board already holds, drops any pick whose net goal is under $0.11, then opens one paper trade with exit_agent using the board's exact
 plan: size, leverage, target, stop, window and cost (20 minutes longest). When no fixed
 goal is reachable, the board's move scout adjusts the goal to the best reachable move
 and publishes that row in the same list. Keep both
@@ -19,7 +19,8 @@ STATE_FILE = "/data/state.json" if os.path.isdir("/data") else os.path.join(HERE
 STATE_URL = os.environ.get("BOARD_STATE_URL") or "http://127.0.0.1:8787/state"
 URL = "https://api.hyperliquid.xyz/info"    # public market data, no key needed
 
-SKIP = {"BTC", "ETH"}           # the board model never trades these
+SKIP = {"ETH"}                  # the board model never trades this
+MIN_GOAL = 0.11                 # smallest net goal in dollars; no trades for a few cents
 COST_PCT = 0.15                 # board plan cost: taker 0.13 + slip 0.02
 DAILY_LOSS = 1.0                # dollars; about three stopped trades at the board risk
 COOLDOWN = 3600                 # seconds before the same coin is tried again
@@ -95,6 +96,8 @@ def picks(state):
         except (KeyError, TypeError, ValueError):
             continue
         if not (goal > 0 and w > 0 and lev > 0 and N > 0 and pct > 0 and stopPct > 0):
+            continue
+        if goal < MIN_GOAL:
             continue
         out.append({**r, "coin": coin, "side": side, "goal": goal, "w": w, "lev": lev,
                     "N": N, "pct": pct, "stopPct": stopPct, "score": score})
@@ -198,6 +201,8 @@ def selftest():
              "lev": 10, "N": 20, "pct": 2.65, "stopPct": 2.65, "reach": 4.0},
             {"name": "LOW", "side": "LONG", "call": "UP", "score": 75, "goal": .2, "w": 20,
              "lev": 10, "N": 20, "pct": 1.15, "stopPct": 1.15, "reach": 2.0},
+            {"name": "TINY", "side": "LONG", "call": "UP", "score": 85, "goal": .05, "w": 5,
+             "lev": 10, "N": 20, "pct": 0.4, "stopPct": 0.4, "reach": 1.0},
             {"name": "OPEN", "side": "LONG", "call": "UP", "score": 90, "goal": .25, "w": 5,
              "lev": 10, "N": 20, "pct": 1.4, "stopPct": 1.4, "reach": 3.0},
             {"name": "OLD", "side": "LONG", "call": "UP", "score": 95, "goal": .25, "w": 5,
@@ -206,14 +211,14 @@ def selftest():
         "open": [{"coin": "OPEN"}],
     }
     ps = picks(state)
-    assert [p["coin"] for p in ps] == ["SOL", "LOW", "ZEC"], ps
+    assert [p["coin"] for p in ps] == ["BTC", "SOL", "LOW", "ZEC"], ps
     assert picks({"scout": [], "open": []}) == []
 
     class Fake(PaperBroker):
         def price(self, coin):
             return 100.0
 
-    t = enter(ps[0], Fake(), 0)
+    t = enter(next(p for p in ps if p["coin"] == "SOL"), Fake(), 0)
     assert t.lev == 10 and t.notional == 20 and abs(t.target_pct - 2.65) < 1e-9
     assert abs(t.stop - t.entry * (1 - 0.0265)) < 1e-9
     assert t.window_min == 20 and t.goal == 0.5
