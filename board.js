@@ -1027,7 +1027,11 @@ async function portTick() {
     }
   }
   // Drop paper trades whose real order failed, so they do not block slots.
-  if (LIVE.on) PORT.open = PORT.open.filter(t => !(t.realErr && !t.real));
+  if (LIVE.on) {
+    const before = PORT.open.length;
+    PORT.open = PORT.open.filter(t => !(t.realErr && !t.real));
+    if (PORT.open.length !== before) portSave();
+  }
   if (LIVE.on) await liveSync();     // the real positions must match these open trades
   portShow();
 }
