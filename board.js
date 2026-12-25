@@ -31,7 +31,7 @@ function learn(w, x, up) {           // nudge weights toward what really happene
 // goal = the net dollars you want above the stake ($0.50 to $2.50).
 // The stake is a constant here: $2. Leverage is not a setting: the model picks it.
 const STAKE = 3;
-const AUTO_TRADE_PAUSED = false;  // set to false when you want the board to trade
+const AUTO_TRADE_PAUSED = true;   // set to false when you want the board to trade
 const GOALS = [0.2, 0.25, 0.5, 1];         // net dollars above the stake (default $0.20)
 // The default goal is Auto: the model uses the biggest goal that works now, so the board
 // does not sit idle behind a goal that the stop-loss limit makes unreachable.
