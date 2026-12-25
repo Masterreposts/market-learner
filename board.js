@@ -30,7 +30,8 @@ function learn(w, x, up) {           // nudge weights toward what really happene
 // All settings are in percent, except the goal and the leverage.
 // goal = the net dollars you want above the stake ($0.50 to $2.50).
 // The stake is a constant here: $2. Leverage is not a setting: the model picks it.
-const STAKE = 2;
+const STAKE = 3;
+const AUTO_TRADE_PAUSED = true;   // set to false when you want the board to trade
 const GOALS = [0.2, 0.25, 0.5, 1];         // net dollars above the stake (default $0.20)
 // The default goal is Auto: the model uses the biggest goal that works now, so the board
 // does not sit idle behind a goal that the stop-loss limit makes unreachable.
@@ -575,6 +576,9 @@ async function liveOpen(t) {
   } catch (e) {
     t.realOn = false; t.realErr = e.message; portSave();
     liveMsg(`Real order failed on ${t.coin}: ${e.message}`);
+    // A failed real order leaves no position, so drop the paper trade and free the slot.
+    const idx = PORT.open.indexOf(t);
+    if (idx >= 0) { PORT.open.splice(idx, 1); portSave(); portShow(); }
   } finally { LIVE_IN_FLIGHT.delete(t.coin); }
   liveShow();
 }
@@ -1006,6 +1010,19 @@ async function portTick() {
       else if (up ? hi >= t.target : lo <= t.target) await portExit(t, t.target, "goal reached", now);
       else if (now - t.openT > t.w * M) await portExit(t, px, "window over, closed at market", now);
     } catch (e) { liveMsg(`Check failed on ${t.coin}: ${e.message}`); }
+  }
+  // As soon as a slot frees, open the next called market from the last scout instead of
+  // waiting for the next scan.
+  if (!AUTO_TRADE_PAUSED && !scanning && portSlotCount() < PORT_MAX) {
+    if (SCOUT.size === 0) { scan(); }
+    else {
+      const picks = Array.from(SCOUT.values()).slice()
+        .sort((a, b) => (b.score || 0) - (a.score || 0) || (b.reach || 0) - (a.reach || 0));
+      for (const h of picks) {
+        if (portSlotCount() >= PORT_MAX) break;
+        if (portOpen(h)) break;   // one open per tick, so orders stay single
+      }
+    }
   }
   if (LIVE.on) await liveSync();     // the real positions must match these open trades
   portShow();
@@ -1809,8 +1826,9 @@ if (typeof document !== "undefined") {
       // waits out its cooldown, and the next called market takes the slot.
       const picks = (pays.length ? pays : moves.slice(0, 20)).slice()
         .sort((a, b) => (b.score || 0) - (a.score || 0) || (b.reach || 0) - (a.reach || 0));
-      for (const h of picks)
-        if (portSlotCount() >= PORT_MAX || portOpen(h)) break;
+      if (!AUTO_TRADE_PAUSED)
+        for (const h of picks)
+          if (portSlotCount() >= PORT_MAX || portOpen(h)) break;
       await portTick();
       // The goal scout: the markets that pay the goal now, or the move scout's nearest
       // reachable moves when the pinned goal is not reachable.

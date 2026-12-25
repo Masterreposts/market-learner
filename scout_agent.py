@@ -5,11 +5,31 @@ The model runs in board.js. It publishes its picks to state.json through the sig
                        score, px}, ...]
     state["open"]  = the board's open trades
 This agent has no signal of its own. It reads that state, skips ETH and coins the
-board already holds, drops any pick whose net goal is under $0.11, then opens one paper trade with exit_agent using the board's exact
-plan: size, leverage, target, stop, window and cost (20 minutes longest). When no fixed
-goal is reachable, the board's move scout adjusts the goal to the best reachable move
-and publishes that row in the same list. Keep both
-files together. The exit agent reads candle highs and lows after entry, like board.js.
+board already holds, drops any pick whose net goal is under $0.11, then opens one
+paper trade with exit_agent using the board's exact plan: size, leverage, target,
+stop, window and cost (20 minutes longest). When no fixed goal is reachable, the
+board's move scout adjusts the goal to the best reachable move and publishes that
+row in the same list. Keep both files together. The exit agent reads candle highs
+and lows after entry, like board.js.
+
+Market knowledge (for the scout and the model):
+- A trend is a series of higher highs and higher lows (up) or lower highs and lower
+  lows (down). Trade with the trend; do not fight it.
+- A perp (perpetual future) has no expiry. It tracks the spot price and uses funding
+  to keep the two close. Leverage multiplies both gains and losses.
+- Check before a trade: liquidity (volume), volatility (normal move), trend direction,
+  support/resistance, funding, and the model's score/call.
+- A goal is reachable only if the normal move of the window is big enough for the
+  target at the leverage the stop-loss limit allows.
+- Manage orders: stop loss first, then target, then window end. Never move a stop
+  away from the entry; only tighten it.
+- Use CoinGecko to filter out illiquid or flat coins before scouting.
+
+Agent tasks:
+- board.js: learn from recent prices, predict direction, publish scout picks.
+- scout_agent.py: read picks, filter by CoinGecko, open paper trades via exit_agent.
+- exit_agent.py: manage open trade, close at stop/target/window.
+- signer.py: hold the key, send real orders within caps.
 """
 import json, os, sys, time, urllib.error, urllib.request
 import exit_agent as ex
@@ -18,6 +38,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_FILE = "/data/state.json" if os.path.isdir("/data") else os.path.join(HERE, "state.json")
 STATE_URL = os.environ.get("BOARD_STATE_URL") or "http://127.0.0.1:8787/state"
 URL = "https://api.hyperliquid.xyz/info"    # public market data, no key needed
+
+# CoinGecko market filter: only scout liquid, moving coins.
+CG_URL = "https://api.coingecko.com/api/v3/coins/markets"
+CG_MIN_VOLUME = 1_000_000       # 24h USD volume
+CG_MIN_CHANGE = 1.0            # 24h price change, percent
+CG_TTL = 600                   # seconds between CoinGecko refreshes
+CG_CACHE = {"ts": 0.0, "data": {}}
 
 SKIP = {"ETH"}                  # the board model never trades this
 MIN_GOAL = 0.11                 # smallest net goal in dollars; no trades for a few cents
@@ -69,12 +96,66 @@ def state_age():
         return None
 
 
-def picks(state):
+def coingecko_index():
+    """CoinGecko top markets by symbol. Cached for CG_TTL seconds.
+
+    Returns a dict: symbol (upper) -> {volume, market_cap, change_24h, id}.
+    Returns {} on any error, so scouting keeps working without CoinGecko.
+    """
+    now = time.time()
+    if now - CG_CACHE["ts"] < CG_TTL and CG_CACHE["data"]:
+        return CG_CACHE["data"]
+    try:
+        url = CG_URL + "?vs_currency=usd&order=market_cap_desc&per_page=250&page=1"
+        req = urllib.request.Request(url, headers={"Accept": "application/json",
+                                                  "User-Agent": "market-learner-scout/1"})
+        with urllib.request.urlopen(req, timeout=10) as r:
+            rows = json.load(r)
+        data = {}
+        for row in rows or []:
+            sym = str(row.get("symbol") or "").upper()
+            if not sym:
+                continue
+            data[sym] = {
+                "id": row.get("id"),
+                "volume": float(row.get("total_volume") or 0),
+                "market_cap": float(row.get("market_cap") or 0),
+                "change_24h": float(row.get("price_change_percentage_24h") or 0),
+            }
+        CG_CACHE["ts"] = now
+        CG_CACHE["data"] = data
+        return data
+    except Exception:
+        CG_CACHE["ts"] = now - CG_TTL + 60   # retry soon
+        return CG_CACHE["data"]
+
+
+def coingecko_ok(coin, cg):
+    """True when CoinGecko has no data for this coin (stock perps) or it passes filters."""
+    if not cg:
+        return True
+    # Stock/commodity perps on Hyperliquid use the xyz: prefix; CoinGecko does not list them.
+    if ":" in coin:
+        return True
+    data = cg.get(coin.upper())
+    if not data:
+        return True    # unknown coin: do not block scouting
+    if data["volume"] < CG_MIN_VOLUME:
+        return False
+    if abs(data["change_24h"]) < CG_MIN_CHANGE:
+        return False
+    return True
+
+
+def picks(state, cg=None):
     """Valid model picks from the board state, best model score first.
 
-    Old-format rows without side, N, pct or stopPct are skipped. Coins that the board
-    already holds, and BTC/ETH, are skipped.
+    Old-format rows without side, N, pct or stopPct are skipped. Coins that the
+    board already holds, and BTC/ETH, are skipped. CoinGecko filters illiquid or
+    flat coins when data is available.
     """
+    if cg is None:
+        cg = coingecko_index()
     rows = state.get("scout") if isinstance(state, dict) else None
     open_coins = {t.get("coin") for t in (state.get("open") or []) if isinstance(t, dict)}
     out = []
@@ -98,6 +179,8 @@ def picks(state):
         if not (goal > 0 and w > 0 and lev > 0 and N > 0 and pct > 0 and stopPct > 0):
             continue
         if goal < MIN_GOAL:
+            continue
+        if not coingecko_ok(coin, cg):
             continue
         out.append({**r, "coin": coin, "side": side, "goal": goal, "w": w, "lev": lev,
                     "N": N, "pct": pct, "stopPct": stopPct, "score": score})
@@ -179,7 +262,8 @@ def run():
                     print(time.strftime("%H:%M"), f"board state is {age:.0f}s old; waiting")
                     time.sleep(20)
                     continue
-                ps = [p for p in picks(board_state()) if now - last.get(p["coin"], 0) >= COOLDOWN]
+                cg = coingecko_index()
+                ps = [p for p in picks(board_state(), cg) if now - last.get(p["coin"], 0) >= COOLDOWN]
                 if ps:
                     trade = enter(ps[0], broker, time.time())
                 else:
@@ -210,9 +294,9 @@ def selftest():
         ],
         "open": [{"coin": "OPEN"}],
     }
-    ps = picks(state)
+    ps = picks(state, cg={})
     assert [p["coin"] for p in ps] == ["BTC", "SOL", "LOW", "ZEC"], ps
-    assert picks({"scout": [], "open": []}) == []
+    assert picks({"scout": [], "open": []}, cg={}) == []
 
     class Fake(PaperBroker):
         def price(self, coin):
