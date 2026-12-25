@@ -902,7 +902,8 @@ function portOpen(h, now = Date.now(), sidePick) {
   // real order is still in flight or just closed inside the cooldown.
   if (!h || !h.px || portSlotCount() >= PORT_MAX) return false;
   // Do not open a real trade the signer will refuse for being under its minimum.
-  if (LIVE.on && (+(h.N) || STAKE * (h.lev || 10)) < 10.5) return false;
+  const minN = +(LIVE_H && LIVE_H.minNotional) || 10.5;
+  if (LIVE.on && (+(h.N) || STAKE * (h.lev || 10)) < minN) return false;
   if (PORT.open.some(t => t.coin === h.name)) return false;
   // Cooldown uses this coin's latest close, not any older close.
   const lastClose = PORT.done
