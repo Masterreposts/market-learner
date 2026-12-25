@@ -577,7 +577,7 @@ async function liveOpen(t) {
     t.realOn = false; t.realErr = e.message; portSave();
     liveMsg(`Real order failed on ${t.coin}: ${e.message}`);
     // A failed real order leaves no position, so drop the paper trade and free the slot.
-    const idx = PORT.open.indexOf(t);
+    const idx = PORT.open.findIndex(x => x === t || (x.coin === t.coin && x.openT === t.openT));
     if (idx >= 0) { PORT.open.splice(idx, 1); portSave(); portShow(); }
   } finally { LIVE_IN_FLIGHT.delete(t.coin); }
   liveShow();
@@ -901,6 +901,8 @@ function portOpen(h, now = Date.now(), sidePick) {
   // Single-order guard: one order per coin at a time, and no order while that coin's
   // real order is still in flight or just closed inside the cooldown.
   if (!h || !h.px || portSlotCount() >= PORT_MAX) return false;
+  // Do not open a real trade the signer will refuse for being under its minimum.
+  if (LIVE.on && (+(h.N) || STAKE * (h.lev || 10)) < 10.5) return false;
   if (PORT.open.some(t => t.coin === h.name)) return false;
   // Cooldown uses this coin's latest close, not any older close.
   const lastClose = PORT.done
@@ -1024,6 +1026,8 @@ async function portTick() {
       }
     }
   }
+  // Drop paper trades whose real order failed, so they do not block slots.
+  if (LIVE.on) PORT.open = PORT.open.filter(t => !(t.realErr && !t.real));
   if (LIVE.on) await liveSync();     // the real positions must match these open trades
   portShow();
 }
