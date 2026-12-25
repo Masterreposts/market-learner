@@ -50,7 +50,7 @@ const AUTO_MARGIN = 0.8;
 const AUTO_COST_HEADROOM = 1.1;
 // Move scout: the smallest net goal a reachable move may pay. A few cents is not worth
 // a trade, so the move scout drops any market that cannot pay this much.
-const MIN_MOVE_GOAL = 0.11;
+const MIN_MOVE_GOAL = 0.05;
 const WINDOWS = [5, 10, 20];       // minutes a trade may take to reach its target
 // The goal: the net dollars you want above the stake. GOAL_AUTO means the board picks
 // the biggest goal that works now.

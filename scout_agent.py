@@ -5,7 +5,7 @@ The model runs in board.js. It publishes its picks to state.json through the sig
                        score, px}, ...]
     state["open"]  = the board's open trades
 This agent has no signal of its own. It reads that state, skips ETH and coins the
-board already holds, drops any pick whose net goal is under $0.11, then opens one
+board already holds, drops any pick whose net goal is under $0.05, then opens one
 paper trade with exit_agent using the board's exact plan: size, leverage, target,
 stop, window and cost (20 minutes longest). When no fixed goal is reachable, the
 board's move scout adjusts the goal to the best reachable move and publishes that
@@ -47,7 +47,7 @@ CG_TTL = 600                   # seconds between CoinGecko refreshes
 CG_CACHE = {"ts": 0.0, "data": {}}
 
 SKIP = {"ETH"}                  # the board model never trades this
-MIN_GOAL = 0.11                 # smallest net goal in dollars; no trades for a few cents
+MIN_GOAL = 0.05                 # smallest net goal in dollars; no trades for a few cents
 COST_PCT = 0.15                 # board plan cost: taker 0.13 + slip 0.02
 DAILY_LOSS = 1.0                # dollars; about three stopped trades at the board risk
 COOLDOWN = 3600                 # seconds before the same coin is tried again
