@@ -295,7 +295,7 @@ def selftest():
         "open": [{"coin": "OPEN"}],
     }
     ps = picks(state, cg={})
-    assert [p["coin"] for p in ps] == ["BTC", "SOL", "LOW", "ZEC"], ps
+    assert [p["coin"] for p in ps] == ["BTC", "TINY", "SOL", "LOW", "ZEC"], ps
     assert picks({"scout": [], "open": []}, cg={}) == []
 
     class Fake(PaperBroker):
